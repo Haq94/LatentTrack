@@ -1,0 +1,40 @@
+latenttrack/
+├── configs/
+│ ├── baselines.yaml
+│ └── experiment_defaults.yaml
+├── data/
+│ ├── synthetic_e1.py
+│ ├── jena_loader.py
+│ └── __init__.py
+├── experiments/
+│ ├── run_experiment.py
+│ └── __init__.py
+├── models/
+│ ├── latenttrack.py
+│ ├── hypernet.py
+│ ├── heads.py
+│ ├── backbones/
+│ │ ├── gru_summarizer.py
+│ │ ├── rnn_summarizer.py
+│ │ └── __init__.py
+│ ├── baselines/
+│ │ ├── vrnn.py
+│ │ ├── dssm.py
+│ │ ├── mc_dropout.py
+│ │ ├── deep_ensemble.py
+│ │ ├── bbb.py
+│ │ ├── ttt.py
+│ │ └── __init__.py
+│ └── __init__.py
+├── training/
+│ ├── train_latenttrack.py
+│ ├── algorithms.py # Exact, Chunk, Approx stride
+│ └── __init__.py
+├── utils/
+│ ├── fairness.py
+│ ├── metrics.py
+│ ├── param_counter.py
+│ ├── logging_utils.py
+│ └── __init__.py
+├── README.md
+└── setup.py (optional)

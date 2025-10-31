@@ -1,0 +1,21 @@
+datasets:
+E1:
+name: synthetic_e1
+length: 12000
+batch_size: 1
+E2:
+name: jena
+context_h: 24
+target_h: 1
+ood_scale_last_frac: 0.1
+
+
+metrics:
+- rmse
+- nll
+- crps
+- ece
+- mse_var_r2
+- aurc
+- latency_ms
+- peak_mem_mb

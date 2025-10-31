@@ -1,0 +1,51 @@
+defaults:
+device: auto # 'cuda' if available else 'cpu'
+window: 256
+stride: 1
+latent_dim: 8
+mixture_width: 4 # K
+max_params_diff: 0.05
+seeds: [0, 1, 2]
+trainer: exact # exact | chunk | approx
+
+
+models:
+LatentTrack:
+type: lt_full # lt_full | lt_head
+backbone: gru
+elbo: unstructured # unstructured | structured
+d: 8
+K: 4
+weighting: fixed_recency # fixed_recency | surprise_aware
+
+
+VRNN:
+type: vrnn
+hidden_dim: 128
+latent_dim: 8
+sample_K: 4
+
+
+DSSM:
+type: dssm
+latent_dim: 8
+transition: gaussian
+emission: mlp
+sample_K: 4
+
+
+MC_Dropout:
+type: mcdropout
+dropout_p: 0.1
+sample_K: 4
+
+
+DeepEnsemble:
+type: ensemble
+ensemble_size: 4 # M = K
+
+
+BBB_or_TTT:
+type: bbb # bbb | ttt
+sample_K: 4
+inner_steps: 0 # 1–2 if using TTT
