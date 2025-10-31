@@ -1,9 +1,8 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from .hypernet import HyperNet
-from .heads import GaussianHead, nll_gaussian
-
+from models.hypernet import HyperNet
+from models.heads import GaussianHead, nll_gaussian
 
 class PriorHead(nn.Module):
     def __init__(self, s_dim, z_dim):
@@ -14,7 +13,6 @@ class PriorHead(nn.Module):
         mu, log_sigma = torch.chunk(h, 2, dim=-1)
         return mu, log_sigma.clamp(-4, 3)
 
-
 class PosteriorHead(nn.Module):
     def __init__(self, s_dim, z_dim):
         super().__init__()
@@ -24,40 +22,29 @@ class PosteriorHead(nn.Module):
         mu, log_sigma = torch.chunk(h, 2, dim=-1)
         return mu, log_sigma.clamp(-4, 3)
 
-
 def _extract_linear_shapes_from_predictor(predictor, y_dim):
     """
     Return ordered list of (in_features, out_features) for ALL Linear layers.
-    The final linear must output 2*y_dim (mu, log_sigma).
-    Supported:
-      - nn.Sequential with Linear/ReLU/... in forward order
-      - any module exposing `layer_shapes` (list of (in,out))
+    Final layer must output 2*y_dim (mu, log_sigma).
     """
     if hasattr(predictor, "layer_shapes"):
         shapes = list(predictor.layer_shapes)
     elif isinstance(predictor, nn.Sequential):
-        shapes = []
-        for m in predictor.children():
-            if isinstance(m, nn.Linear):
-                shapes.append((m.in_features, m.out_features))
+        shapes = [(m.in_features, m.out_features) for m in predictor.children() if isinstance(m, nn.Linear)]
     else:
-        raise ValueError(
-            "LT-full requires `predictor` to be an nn.Sequential of Linear layers "
-            "or expose `layer_shapes` (list of (in,out))."
-        )
+        raise ValueError("Predictor must be nn.Sequential of Linears or expose `layer_shapes`.")
+    if not shapes:
+        raise ValueError("No Linear layers found in predictor.")
     if shapes[-1][1] != 2 * y_dim:
         raise ValueError(f"Final linear must output 2*y_dim={2*y_dim}, got {shapes[-1][1]}.")
     return shapes
 
-
 class LatentTrack(nn.Module):
     """
-    LatentTrack with a working LT-full path:
+    LatentTrack (LT-full by default):
       - prior/posterior over z_t from s_{t-1}, s_t
       - hypernet maps z_t -> ALL predictor weights/biases (full MLP)
-      - ELBO step with MC over q(z_t | D_{1:t})
-
-    LT-head code remains present but is unused when lt_head_only=False.
+      - ELBO with MC over q(z_t | D_{1:t})
     """
     def __init__(self, s_dim, x_dim, y_dim, z_dim=8, K=4,
                  backbone=None, predictor=None, lt_head_only=False):
@@ -70,27 +57,26 @@ class LatentTrack(nn.Module):
         self.x_dim = x_dim
 
         if lt_head_only:
-            # (kept for completeness; not used in LT-full)
+            # LT-head (kept for completeness)
             assert predictor is not None, "LT-head requires a feature body as `predictor`."
             self.feature_body = predictor
             self.feat_dim = getattr(predictor, "out_feat", None)
             if self.feat_dim is None:
-                raise ValueError("Provide a feature body with attribute `out_feat` (feature size).")
+                raise ValueError("Feature body must have attribute `out_feat` (feature size).")
             final_out = 2 * y_dim
             self.out_params = self.feat_dim * final_out + final_out
             self.layer_shapes = None
         else:
-            # --- LT-full: hypernet emits ALL MLP weights (including final 2*y_dim) ---
+            # LT-full
             if predictor is None:
                 raise ValueError("LT-full requires a predictor template to infer layer shapes.")
             self.feature_body = None
             self.layer_shapes = _extract_linear_shapes_from_predictor(predictor, y_dim)
-            # total params = sum_l (W_l + b_l)
             self.out_params = sum(out_f * in_f + out_f for (in_f, out_f) in self.layer_shapes)
 
         self.hyper = HyperNet(z_dim, self.out_params)
 
-    # ----------------- distributions -----------------
+    # ---- dists ----
     def prior_dist(self, s_prev):
         mu, log_sigma = self.prior(s_prev)
         return torch.distributions.Normal(mu, torch.exp(log_sigma))
@@ -99,7 +85,7 @@ class LatentTrack(nn.Module):
         mu, log_sigma = self.posterior(s_curr)
         return torch.distributions.Normal(mu, torch.exp(log_sigma))
 
-    # ----------------- packing/apply -----------------
+    # ---- LT-head apply ----
     def _apply_lt_head(self, x, theta_flat):
         B = x.shape[0]
         feats = self.feature_body(x)                      # (B, feat_dim)
@@ -111,42 +97,33 @@ class LatentTrack(nn.Module):
         mu, log_sigma = torch.chunk(logits, 2, dim=-1)
         return mu, log_sigma.clamp(-5, 2)
 
+    # ---- LT-full unpack & apply ----
     def _unpack_full(self, theta_flat):
-        """
-        Unpack flat theta into batched [(W1,b1), (W2,b2), ...].
-        theta_flat: (B, P); returns list of length L with W: (B,out,in), b: (B,out).
-        """
+        """Unpack flat theta (B, P) -> [(W1,b1),...,(WL,bL)] with W:(B,out,in), b:(B,out)."""
         assert self.layer_shapes is not None, "LT-full requires layer_shapes."
         B, P = theta_flat.shape
-        params = []
-        offset = 0
+        params, offset = [], 0
         for (in_f, out_f) in self.layer_shapes:
             w_n = out_f * in_f
-            W = theta_flat[:, offset:offset + w_n].view(B, out_f, in_f)
-            offset += w_n
-            b = theta_flat[:, offset:offset + out_f]
-            offset += out_f
+            W = theta_flat[:, offset:offset + w_n].view(B, out_f, in_f); offset += w_n
+            b = theta_flat[:, offset:offset + out_f];                    offset += out_f
             params.append((W, b))
         if offset != P:
             raise RuntimeError(f"Unpack mismatch: used {offset} of {P} parameters.")
         return params
 
     def _apply_lt_full(self, x, theta_flat):
-        """
-        Apply full meta-MLP generated by hypernet to x.
-        Uses ReLU between all Linear layers except the final head (which outputs 2*y_dim).
-        """
-        params = self._unpack_full(theta_flat)  # list of (W,b)
+        """Apply meta-MLP: ReLU between layers, last layer outputs [mu, log_sigma]."""
+        params = self._unpack_full(theta_flat)
         h = x
         for i, (W, b) in enumerate(params):
-            # h_next[b, out] = h[b, in] @ W[b, out, in]^T + b[b, out]
-            h = torch.einsum('boi,bi->bo', W, h) + b
+            h = torch.einsum('boi,bi->bo', W, h) + b  # per-sample Linear
             if i < len(params) - 1:
                 h = F.relu(h)
         mu, log_sigma = torch.chunk(h, 2, dim=-1)
         return mu, log_sigma.clamp(-5, 2)
 
-    # ----------------- training step -----------------
+    # ---- training step ----
     def elbo_step(self, s_prev, s_curr, x_t, y_t, beta=1.0, structured=False):
         q = self.posterior_dist(s_curr)  # q(z_t | D_{1:t})
         p = self.prior_dist(s_prev)      # p(z_t | D_{1:t-1})
@@ -168,9 +145,10 @@ class LatentTrack(nn.Module):
         stats = {"nll": float(E_nll.detach()), "kl": float(kl.detach()), "elbo": float(elbo.detach())}
         return elbo, stats
 
-    # ----------------- deployment -----------------
+    # ---- deployment ----
     @torch.no_grad()
     def predict_mixture(self, s_prev, x_t):
+        """Return predictive mean/variance via prior sampling."""
         p = self.prior_dist(s_prev)
         mus, vars_ = [], []
         for _ in range(self.K):
@@ -187,3 +165,102 @@ class LatentTrack(nn.Module):
         mean = mu_stack.mean(0)
         var = var_stack.mean(0) + mu_stack.var(0, unbiased=False)
         return mean, var
+
+# ---------- __main__: regression script ----------
+if __name__ == "__main__":
+    # Imports
+    from data.synthetic_e1 import SyntheticE1
+    from models.hypernet import HyperNet
+    from models.backbones.gru_summarizer import GRUSummarizer, Enc
+    from torch.utils.data import DataLoader
+    # Config
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    x_dim, y_dim, s_dim = 1, 1, 64
+    z_dim, K = 8, 4
+    enc_dim = 32
+    T = 12000
+    epochs = 1
+    lr = 2e-3
+    grad_clip = 1.0
+
+    torch.manual_seed(0)
+
+    # Data (batch_size=1 to keep a clean causal state)
+    ds = SyntheticE1(T=T, seed=0)
+    loader = DataLoader(ds, batch_size=1, num_workers=0)
+
+    # Encoder + Summarizer
+    enc = Enc(x_dim=x_dim, y_dim=y_dim, enc_dim=enc_dim).to(device)
+    summ = GRUSummarizer(in_dim=enc_dim, hidden_dim=s_dim).to(device)
+
+    # Predictor template for LT-full (end with 2*y outputs)
+    predictor_template = nn.Sequential(
+        nn.Linear(x_dim, 64), nn.ReLU(),
+        nn.Linear(64, 64),    nn.ReLU(),
+        nn.Linear(64, 2 * y_dim)
+    )
+
+    # LatentTrack
+    lt = LatentTrack(s_dim=s_dim, x_dim=x_dim, y_dim=y_dim,
+                     z_dim=z_dim, K=K, predictor=predictor_template).to(device)
+
+    # Optimizer (train amortized inference + hypernet + heads)
+    opt = torch.optim.Adam(list(enc.parameters()) +
+                           list(summ.parameters()) +
+                           list(lt.parameters()), lr=lr)
+
+    # Training loop (online, single-step ELBO; detach state to avoid unbounded graphs)
+    for epoch in range(1, epochs + 1):
+        lt.train(); enc.train(); summ.train()
+        s_prev = None
+        running = {"nll": 0.0, "kl": 0.0, "elbo": 0.0}
+        steps = 0
+
+        for x, y, t in loader:
+            x, y = x.to(device), y.to(device)
+            # amortized posterior update using (x_t, y_t)
+            e_t = enc(x, y)                # (B=1, 1, enc_dim)
+            s_curr = summ(s_prev, e_t)     # (1, B=1, s_dim)
+
+            elbo, stats = lt.elbo_step(
+                s_prev = (s_prev.detach() if s_prev is not None else summ.init_state(1, device=device)),
+                s_curr = s_curr,
+                x_t = x,
+                y_t = y,
+                beta = 1.0
+            )
+
+            opt.zero_grad()
+            (-elbo).backward()             # maximize ELBO
+            nn.utils.clip_grad_norm_(list(enc.parameters()) + list(summ.parameters()) + list(lt.parameters()), grad_clip)
+            opt.step()
+
+            # advance state (stop gradients through time)
+            s_prev = s_curr.detach()
+
+            # log
+            for k in running: running[k] += stats[k]
+            steps += 1
+            if steps % 500 == 0:
+                print(f"[epoch {epoch} step {steps}] "
+                      f"ELBO {running['elbo']/steps:.4f} | NLL {running['nll']/steps:.4f} | KL {running['kl']/steps:.4f}")
+
+        print(f"[epoch {epoch} done] "
+              f"ELBO {running['elbo']/steps:.4f} | NLL {running['nll']/steps:.4f} | KL {running['kl']/steps:.4f}")
+
+    # Quick predictive sanity on a fresh stream
+    lt.eval(); enc.eval(); summ.eval()
+    test_loader = DataLoader(SyntheticE1(T=1000, seed=123), batch_size=1, num_workers=0)
+    s_prev = None
+    mse_sum = 0.0; n = 0
+    with torch.no_grad():
+        for x, y, t in test_loader:
+            x, y = x.to(device), y.to(device)
+            # use prior for deployment
+            if s_prev is None: s_prev = summ.init_state(1, device=device)
+            mean, var = lt.predict_mixture(s_prev, x)
+            mse_sum += F.mse_loss(mean, y).item()
+            # roll state using (x,y) to keep the filter warm
+            s_prev = summ(s_prev, enc(x, y))
+            n += 1
+    print(f"[test] MSE: {mse_sum / max(1,n):.4f}")

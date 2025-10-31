@@ -1,0 +1,131 @@
+LatentTrack — Execution To‑Do (v1)
+===================================
+Goal: finish code, run experiments, and generate paper‑ready figures with minimal decision load.
+
+
+0) Quick Status (write your initials/date once done)
+---------------------------------------------------
+[ ] Confirm GPU available: `nvidia-smi`
+[ ] Confirm CUDA + PyTorch matching: `python -c "import torch;print(torch.__version__, torch.cuda.is_available(), torch.version.cuda)"`
+[ ] Create/activate env: `conda create -n lt python=3.11 -y && conda activate lt`
+[ ] Install torch (CUDA build) — pick ONE (verify your CUDA driver):
+    - CUDA 12.x: `pip install torch --index-url https://download.pytorch.org/whl/cu121`
+    - CUDA 11.8: `pip install torch --index-url https://download.pytorch.org/whl/cu118`
+[ ] Install deps: `pip install numpy matplotlib tqdm pyyaml`
+[ ] Smoke test GPU: `python - <<'PY'\nimport torch;print('CUDA OK?', torch.cuda.is_available(), torch.cuda.get_device_name(0))\nPY`
+
+
+1) Code Wiring — ELBO & Trainers
+---------------------------------
+[ ] Ensure `structured` toggle is actually respected by KL (no fallback):
+    - `models/latenttrack.py::elbo_step(s_prev, s_curr, x_t, y_t, beta, structured)`
+      * Unstructured: KL[q(z_t|s_t) || p(z_t|s_{t-1})]
+      * Structured:  E_{z_{t-1}~q(z_{t-1}|s_{t-1})} KL[q(z_t|s_t) || p(z_t|z_{t-1}, s_{t-1})]
+      * Requires: `transition_prior_dist(s_prev, z_prev)` when structured=True.
+[ ] Verify every trainer passes true (s_prev, s_curr):
+    - `training/algorithms.py` — look for `self.summ(s_prev, e_t)` then pass both to `elbo_step`.
+[ ] Rewire CLI switch:
+    - `training/train_latenttrack.py` add `--structured` flag → pass into trainer cfg + model.
+[ ] Sanity assert:
+    - If `--structured` and model lacks `transition_prior_dist`, raise NotImplementedError.
+
+
+2) Data — Port & Loader
+-----------------------
+[ ] E1 (synthetic) works: `data/synthetic_e1.py` (streaming IterableDataset)
+[ ] Port the second dataset (name: __________):
+    - Add file `data/<name>.py` with an `IterableDataset` that yields (x_t, y_t, t).
+    - Handle normalization and feature shaping inside the loader.
+[ ] Add registry:
+    - `data/__init__.py`: `get_stream(name, **kwargs)` returning an `IterableDataset`.
+[ ] CLI support:
+    - `train_latenttrack.py --data {e1,<name>}` with dataset‑specific args.
+
+
+3) Experiments — Main Script
+----------------------------
+[ ] Main runner: `training/main.py` (single entrypoint)
+    - Args: `--algo {exact,chunk,approx} --structured --data DATA --epochs E --T T --seed SEED --beta B --K K --device cuda --outdir results/exp_*`
+    - Responsibilities:
+        * build dataset + model + trainer from YAML/args
+        * train; save checkpoints (*.pt), metrics (*.npz/json), and logs (*.txt)
+        * call figure scripts
+[ ] Metrics/logging:
+    - Save per‑epoch: ELBO, NLL, KL, train_sec
+    - Save test MSE on a held‑out 1k‑step stream
+    - Include config snapshot (dump args + git short SHA if available) to `config.yaml`
+
+
+4) Figures — Paper Parity
+-------------------------
+[ ] Make a single figure driver: `scripts/make_figs.py` with subcommands:
+    - F1: Structured vs Unstructured (NLL/KL curves + final MSE bars)
+    - F2: Algorithms {exact,chunk,approx} comparison (ELBO vs wall‑clock)
+    - F3: Baselines (BBB / VRNN / DSSM / DeepEns / MC‑Dropout / TTT) vs LatentTrack
+    - F4: Predictive uncertainty under shift (ID vs OOD slices)
+[ ] Each figure function:
+    - Loads metrics from `results/**/metrics.npz`
+    - Saves to `figs/ICML/Fx_*.pdf` (vector) + `.png` (bitmap)
+    - Uses consistent style (e.g., `mpl.rcParams["figure.dpi"]=200`)
+[ ] Acceptance check: figures match paper layout/aspect/labels.
+
+
+5) Baselines — Ensure Drop‑in
+-----------------------------
+[ ] `training/train_baselines.py` runs end‑to‑end on E1
+[ ] Hook baselines into `scripts/make_figs.py` (shared plotting utils)
+[ ] Consistent seeds and evaluation windows with LatentTrack
+
+
+6) Repro & Packaging
+--------------------
+[ ] Save checkpoints: `checkpoints/latrack_<date>_<gitsha>.pt`
+[ ] Save metrics: `results/<exp_name>/metrics.npz/json`
+[ ] Save config: `results/<exp_name>/config.yaml`
+[ ] Write a short README with exact commands used per figure (copy‑paste ready)
+[ ] Optional: `make repro_figs` target in a tiny Makefile to rebuild all figures.
+
+
+7) Sanity Tests (fast, GPU)
+---------------------------
+[ ] 200 steps E1 with `--algo exact --structured=False` runs (< few minutes)
+[ ] Same with `--structured=True` (transition_prior_dist implemented)
+[ ] `predict_mixture(s_prev, x_t)` returns finite mean/var
+[ ] Changing `--K` changes variance, not mean (law of total variance check)
+[ ] Trainer log keys present: {"nll","kl","elbo","train_sec"}
+[ ] One baseline (VRNN) runs 200 steps and logs ELBO decreasing
+
+
+8) Minimal Command Cookbook (paste into terminal)
+-------------------------------------------------
+# LatentTrack (unstructured, exact)
+python -m training.train_latenttrack --algo exact --structured 0 --data e1 --epochs 1 --T 12000 --beta 1.0 --K 8 --device cuda --outdir results/lt_exact_unstruct
+
+# LatentTrack (structured, approx stride)
+python -m training.train_latenttrack --algo approx --structured 1 --data e1 --epochs 1 --T 12000 --beta 1.0 --K 8 --device cuda --outdir results/lt_approx_struct
+
+# Baselines
+python -m training.train_baselines --model vrnn --epochs 1 --T 12000 --device cuda
+python -m training.train_baselines --model bbb  --epochs 1 --T 12000 --device cuda
+
+# Figures
+python scripts/make_figs.py F1 --root results --out figs/ICML
+python scripts/make_figs.py F2 --root results --out figs/ICML
+python scripts/make_figs.py F3 --root results --out figs/ICML
+python scripts/make_figs.py F4 --root results --out figs/ICML
+
+
+9) Energy‑Aware Work Cadence (optional)
+---------------------------------------
+[ ] 45‑minute focused block → stop
+[ ] Stand, water, 5‑minute reset
+[ ] Next block: switch between code vs writing (alternate modalities)
+[ ] Quit for the day when diffs/plots get sloppy — backlog a note to self in this file.
+
+
+Appendix: Micro‑checks (when eyes are tired)
+--------------------------------------------
+[ ] `s_curr = h(s_prev, e_t)` then call `elbo_step(s_prev, s_curr, ...)`
+[ ] Require `transition_prior_dist` when `--structured` else raise
+[ ] Don’t silently “fallback” structured to unstructured
+[ ] Save seeds, versions, and args with metrics for reproducibility
