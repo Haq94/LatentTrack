@@ -32,6 +32,7 @@ latenttrack/
 │   ├── algorithms.py               # Algorithms 1 (Exact), 3 (Chunk stride), 4 (Approx stride); structured/unstructured ELBO
 │   └── __init__.py
 ├── utils/
+    ├── timing.py
 │   ├── fairness.py
 │   ├── metrics.py
 │   ├── param_counter.py

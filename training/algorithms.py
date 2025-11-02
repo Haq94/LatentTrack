@@ -1,154 +1,174 @@
+# algorithms.py
+# LatentTrack trainers: Exact Window, Chunk TBPTT, Approx+Corrective TBPTT
+# Fixes stale-encoding by buffering raw (x,y) only and re-encoding with current weights.
 
-import time
-from dataclasses import dataclass
-from typing import Iterator, Dict, Any, Optional, Tuple, List
+import math
+from dataclasses import dataclass, field
+from typing import Iterable, List, Optional, Tuple, Dict, Any
 
 import torch
 from torch import nn
 
 
-# -----------------------------
-# Credit weighting helpers
-# -----------------------------
-
-def fixed_recency_weights(tmin: int, tmax: int, lam: float = 1.0) -> List[float]:
-    '''
-    Return a list of weights [w_tau] for tau in [tmin, tmax], with w_tau = lam ** (tmax - tau).
-    lam in (0,1] emphasizes recency; lam=1 makes uniform weights.
-    '''
-    assert 0 < lam <= 1.0
-    return [lam ** (tmax - tau) for tau in range(tmin, tmax + 1)]
-
-
-class SurpriseEMA:
-    '''Simple EMA tracker for NLL to support "surprise-aware" weights.'''
-    def __init__(self, alpha: float = 0.05):
-        self.alpha = alpha
-        self.ema = None
-
-    def update(self, value: float) -> float:
-        if self.ema is None:
-            self.ema = value
-        else:
-            self.ema = (1 - self.alpha) * self.ema + self.alpha * value
-        return self.ema
-
-def surprise_aware_weights(
-    tmin: int, tmax: int, nll_list: List[float], ema_obj: SurpriseEMA,
-    lam: float = 1.0, alpha: float = 1.0
-) -> List[float]:
-    '''
-    w_tau = lam^(tmax - tau) * exp( alpha * max(NLL_tau - EMA_NLL_tau, 0) )
-    We pass in the nll_list for the window so the EMA can be rolled causally.
-    '''
-    ws = []
-    # Roll a causal EMA across the window (no peeking forward from each tau)
-    ema_val = None if ema_obj.ema is None else float(ema_obj.ema)
-    for idx, tau in enumerate(range(tmin, tmax + 1)):
-        nll_tau = float(nll_list[idx])
-        if ema_val is None:
-            ema_val = nll_tau
-        else:
-            ema_val = (1 - ema_obj.alpha) * ema_val + ema_obj.alpha * nll_tau
-        surprise = max(nll_tau - ema_val, 0.0)
-        w = (lam ** (tmax - tau)) * torch.exp(torch.tensor(alpha * surprise)).item()
-        ws.append(w)
-    # Update the external EMA with the last value so it remains causal across windows
-    ema_obj.ema = ema_val
-    return ws
-
-
-# -----------------------------
-# Config
-# -----------------------------
-
 @dataclass
-class WindowCfg:
-    # Window size and stride (in steps)
-    W: int = 256
-    S: int = 1  # update stride (Algorithm 1 recompute cadence, or chunk/micro cadence)
-    # Weighting scheme
-    weighting: str = "fixed_recency"  # or "surprise_aware"
-    recency_lambda: float = 1.0
-    surprise_alpha: float = 1.0
-    ema_alpha: float = 0.05
-    # ELBO
-    structured_kl: bool = False  # False -> unstructured (marginal prior KL), True -> structured (expected transition KL)
+class TrainerCfg:
+    # ---- fields expected by your CLI / call-site ----
+    W: int = 256                      # window length (legacy name)
+    S: int = 32                       # stride (legacy name)
+    weighting: str = "uniform"        # placeholder for future loss weighting schemes
+    recency_lambda: float = 0.0       # optional decay param (unused by core trainers)
+    surprise_alpha: float = 0.0       # optional surprise weighting (unused by core trainers)
+    ema_alpha: float = 0.0            # optional EMA smoothing (unused by core trainers)
+    structured_kl: bool = False
+    kl_mc: int = 3                    # Number of samples used to calculate the kl-div in the structured ELBO
     beta: float = 1.0
-    # Mixture samples (also lives in model; here for convenience and logging)
-    K: int = 4
-    # Gradient clipping
-    grad_clip: float = 1.0
+    K: int = 8                        # number of mixture samples used by model
+    grad_clip: Optional[float] = 1.0
+
+    # ---- common trainer knobs ----
+    epochs: int = 1
+    chunk_len: int = 256              # for chunk TBPTT
+    log_every: int = 50
+    device: str = "cuda"
+
+    # ---- derived mirrors used internally by trainers ----
+    window: int = field(init=False)   # mirrors W
+    stride: int = field(init=False)   # mirrors S
+
+    def __post_init__(self):
+        # Map legacy names to internal names
+        self.window = int(self.W)
+        self.stride = int(self.S)
+
+        # Be tolerant of stringy booleans from argparse
+        if isinstance(self.structured_kl, str):
+            self.structured_kl = self.structured_kl.strip().lower() in ("1","true","yes","y")
 
 
-# -----------------------------
-# Trainer implementing Algorithms 1, 3, 4
-# -----------------------------
 
-class LTTrainer:
-    '''
-    Implements:
-      - Algorithm 1 (Exact rolling-window recompute)
-      - Algorithm 3 (Chunk stride with partial TBPTT)
-      - Algorithm 4 (Approx stride micro-steps + window-end TBPTT)
-    The ELBO calculation is delegated to model.elbo_step(..., structured=cfg.structured_kl).
-    '''
+class LatentTrackTrainer:
+    """
+    Expects:
+      - self.enc(x_t, y_t) -> e_t
+      - self.summ(s_prev, e_t) -> s_curr  (with .init_state(B, device))
+      - self.model.elbo_step(s_prev, s_curr, x_t, y_t, beta, structured) -> (elbo, stats)
+        * elbo: scalar tensor (maximize). We'll minimize -elbo.
+        * stats: dict with 'nll', 'kl', 'elbo' floats (for logging)
+    """
+
     def __init__(
         self,
         model: nn.Module,
-        encoder: nn.Module,
-        summarizer: nn.Module,
+        enc: nn.Module,
+        summ: nn.Module,
         optimizer: torch.optim.Optimizer,
-        device: str,
-        cfg: WindowCfg,
+        cfg: TrainerCfg,
+        device: Optional[torch.device] = None,
     ):
         self.model = model
-        self.enc = encoder
-        self.summ = summarizer
+        self.enc = enc
+        self.summ = summ
         self.opt = optimizer
-        self.device = device
         self.cfg = cfg
-        self._nll_ema = SurpriseEMA(alpha=cfg.ema_alpha)
+        self.device = torch.device(device or cfg.device)
 
-    # --------- Common helpers ---------
+        for m in (self.model, self.enc, self.summ):
+            m.to(self.device)
+
+    # ---------- helpers ----------
 
     @torch.no_grad()
-    def _advance_detached(self, s_det: Optional[torch.Tensor], D):
-        '''Advance the summarizer one step without keeping graph; return new detached state and cached encodings.'''
-        x_t, y_t, _ = D
-        x_t, y_t = x_t.to(self.device), y_t.to(self.device)
-        e_t = self.enc(x_t, y_t)  # (B, enc_dim)
+    def _advance_detached_raw(
+        self,
+        s_det: Optional[torch.Tensor],
+        sample: Tuple[torch.Tensor, torch.Tensor, Any],
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """
+        Advance a detached running state with CURRENT weights.
+        Store RAW (x,y) only in the stream buffer (no cached e_t).
+        """
+        x_t, y_t, _ = sample
+        x_t = x_t.to(self.device)
+        y_t = y_t.to(self.device)
+
         if s_det is None:
-            # Initialize summarizer state for batch size=1
-            s_det = self.summ.init_state(batch_size=x_t.shape[0], device=self.device)
-        s_det = self.summ(s_det, e_t)
-        s_det = s_det.detach()
-        return s_det, (x_t, y_t, e_t)
+            B = x_t.shape[0]
+            s_det = self.summ.init_state(batch_size=B, device=self.device)
+
+        e_t = self.enc(x_t, y_t)            # no grad due to no_grad() context
+        s_det = self.summ(s_det, e_t).detach()
+        return s_det, (x_t, y_t)
+
+    @torch.no_grad()
+    def _rebuild_detached_ring(
+        self, buffer_xy: List[Tuple[torch.Tensor, torch.Tensor]]
+    ) -> List[torch.Tensor]:
+        """
+        Recompute detached prefix states for the entire active buffer using CURRENT weights.
+        Called after any optimizer step that updated parameters over the window.
+        """
+        s_ring: List[torch.Tensor] = []
+        s_det: Optional[torch.Tensor] = None
+        for x_t, y_t in buffer_xy:
+            if s_det is None:
+                s_det = self.summ.init_state(batch_size=x_t.shape[0], device=self.device)
+            e_t = self.enc(x_t, y_t)
+            s_det = self.summ(s_det, e_t).detach()
+            s_ring.append(s_det.clone().detach())
+        return s_ring
+    
+    @torch.no_grad()
+    def _advance_prefix_on_pop(self, s_prefix: torch.Tensor,
+                            x_old: torch.Tensor, y_old: torch.Tensor) -> torch.Tensor:
+        """
+        Advance the detached prefix state by exactly one popped sample and
+        update the causal EMA prefix (for surprise weights) with that sample's NLL.
+        """
+        e_old = self.enc(x_old, y_old)
+        s_next = self.summ(s_prefix, e_old).detach()
+
+        # Update EMA only if surprise weighting is active
+        if (self.cfg.weighting or "").lower() == "surprise" and self.cfg.ema_alpha > 0.0:
+            # reuse model's per-step stats to get NLL of the popped item
+            elbo_old, stats_old = self.model.elbo_step(
+                s_prev=s_prefix, s_curr=s_next, x_t=x_old, y_t=y_old,
+                beta=self.cfg.beta, structured=self.cfg.structured_kl
+            )
+            nll_old = float(stats_old.get("nll", 0.0))
+            if getattr(self, "ema_prefix", None) is None:
+                self.ema_prefix = nll_old
+            else:
+                self.ema_prefix = (1.0 - self.cfg.ema_alpha) * self.ema_prefix + self.cfg.ema_alpha * nll_old
+
+        return s_next
 
     def _compute_window_objective(
         self,
-        stream_buffer: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
-        s_start: torch.Tensor,
+        buffer_xy: List[Tuple[torch.Tensor, torch.Tensor]],
+        s_start: Optional[torch.Tensor],
         beta_t: float,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        '''
-        Rebuild a fresh graph over the current window [tmin..t] using s_start as the initial state (detached).
-        Returns (loss_to_minimize = -normalized_weighted_elbo, stats_dict averaged).
-        '''
-        tlen = len(stream_buffer)
-        s_prev = s_start  # this is s_{tmin-1} (detached)
-        L_terms = []
-        nll_list = []
-        kl_list = []
+        """
+        Build computation graph over the active window with CURRENT weights:
+        re-encode each (x,y), roll summarizer, accumulate ELBO.
+        Returns (loss_to_minimize, stats).
+        """
+        if s_start is None:
+            # Initialize from batch size of first element
+            B = buffer_xy[0][0].shape[0]
+            s_prev = self.summ.init_state(B, device=self.device)
+        else:
+            s_prev = s_start
 
-        # First pass: compute per-step L_tau so we can derive surprise-aware weights if requested
-        for idx in range(tlen):
-            x_tau, y_tau, e_tau = stream_buffer[idx]
+        elbos: List[torch.Tensor] = []
+        nlls: List[float] = []
+        kls: List[float] = []
 
-            # Build s_curr = h(s_prev, e_tau) with graph
+        for (x_tau, y_tau) in buffer_xy:
+            # Re-encode with graph
+            e_tau = self.enc(x_tau, y_tau)
             s_curr = self.summ(s_prev, e_tau)
 
-            # --- Correct: pass s_prev (before update) and s_curr (after update) ---
             elbo_tau, stats_tau = self.model.elbo_step(
                 s_prev=s_prev,
                 s_curr=s_curr,
@@ -157,260 +177,348 @@ class LTTrainer:
                 beta=beta_t,
                 structured=self.cfg.structured_kl,
             )
+            elbos.append(elbo_tau)
+            nlls.append(float(stats_tau.get("nll", 0.0)))
+            kls.append(float(stats_tau.get("kl", 0.0)))
 
-            L_terms.append(elbo_tau)
-            nll_list.append(float(stats_tau["nll"]))
-            kl_list.append(float(stats_tau["kl"]))
-
-            # advance for next step
             s_prev = s_curr
 
-        # Credit weights (detached)
-        if self.cfg.weighting == "fixed_recency":
-            weights = fixed_recency_weights(1, tlen, lam=self.cfg.recency_lambda)
-        elif self.cfg.weighting == "surprise_aware":
-            weights = surprise_aware_weights(1, tlen, nll_list, self._nll_ema,
-                                             lam=self.cfg.recency_lambda, alpha=self.cfg.surprise_alpha)
-        else:
-            raise ValueError(f"Unknown weighting: {self.cfg.weighting}")
+        elbos_t = torch.stack(elbos)                                 # [L]
+        nlls_t  = torch.tensor(nlls, device=elbos_t.device)          # [L]
 
-        w = torch.tensor(weights, device=self.device, dtype=L_terms[0].dtype).detach()
-        Z = torch.clamp(w.sum(), min=1e-8)
-        L_stack = torch.stack(L_terms)  # shape (tlen,)
-        L_window = (w * L_stack).sum() / Z  # normalized weighted ELBO
-        loss = -L_window  # minimize negative ELBO
+        w = self._compute_window_weights(nlls_t)                     # [L] detached
+        den = torch.clamp(w.sum(), min=1e-8)
+        total_elbo = (w * elbos_t).sum() / den
+        loss = -total_elbo
 
-        # Stats (averages over window for logging)
         stats = {
-            "nll": float(sum(nll_list) / max(1, len(nll_list))),
-            "kl": float(sum(kl_list) / max(1, len(kl_list))),
-            "elbo": float(L_window.detach().item()),
+            "nll": float(sum(nlls) / max(1, len(nlls))),
+            "kl": float(sum(kls) / max(1, len(kls))),
+            "elbo": float(total_elbo.detach()),
         }
         return loss, stats
 
-    # --------- Algorithm 1: Exact Rolling-Window ---------
+    def _compute_window_weights(self, nll_list: torch.Tensor) -> torch.Tensor:
+        """
+        Compute detached causal weights w (len L) for the current window using self.cfg:
+        - cfg.weighting: "uniform" | "fixed_recency" | "surprise"
+        - cfg.recency_lambda (λ), cfg.surprise_alpha (α), cfg.ema_alpha
+        - self.ema_prefix: EMA right BEFORE the window (t_min-1), used for "surprise".
+        Returns raw (unnormalized) weights; normalize at aggregation site.
+        """
+        device = nll_list.device
+        nll_seq = [float(v) for v in nll_list.detach().reshape(-1)]
+        L = len(nll_seq)
+        if L == 0:
+            return torch.empty(0, device=device)
 
-    def train_exact_window(self, stream_iter: Iterator, steps: int) -> Dict[str, Any]:
-        '''
-        Every S steps: recompute the last W steps under current parameters (fresh graph),
-        backprop the normalized, weighted sum. Maintains a ring buffer of detached states/encodings.
-        '''
-        t0 = time.time()
-        self.model.train(); self.enc.train(); self.summ.train()
+        mode = (self.cfg.weighting or "uniform").lower()
 
-        W, S = self.cfg.W, self.cfg.S
-        buffer: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []  # [(x_t, y_t, e_t)]
-        s_det: Optional[torch.Tensor] = None
-        s_det_ring: List[torch.Tensor] = []  # store detached states per step to get s_{tmin-1}
+        # λ in (0,1]; if user left λ=0 (default), treat as 1.0 (no recency decay)
+        lam = float(self.cfg.recency_lambda)
+        lam = 1.0 if lam <= 0.0 else lam
 
-        logs = {"nll": 0.0, "kl": 0.0, "elbo": 0.0}
-        count = 0
+        alpha = float(self.cfg.surprise_alpha)
+        ema_a = float(self.cfg.ema_alpha)
 
-        for step, D in zip(range(1, steps + 1), stream_iter):
-            # Advance detached state and cache encodings
-            s_det, triplet = self._advance_detached(s_det, D)
-            buffer.append(tuple(t.to(self.device) if isinstance(t, torch.Tensor) else t for t in triplet))
-            s_det_ring.append(s_det.clone().detach())
-            if len(buffer) > W:
-                buffer.pop(0)
-                s_det_ring.pop(0)
+        w = []
 
-            # Recompute and update every S steps
-            if (step % S == 0) or (step == steps):
-                # Initial state for window start is s_{tmin-1}; if none, create fresh
-                s_start = s_det_ring[0] if len(s_det_ring) > 0 else self.summ.init_state(1, device=self.device)
-                loss, stats = self._compute_window_objective(buffer, s_start.detach(), beta_t=self.cfg.beta)
+        if mode == "uniform":
+            w = [1.0] * L
 
-                self.opt.zero_grad(set_to_none=True)
-                loss.backward()
-                if self.cfg.grad_clip is not None and self.cfg.grad_clip > 0:
-                    nn.utils.clip_grad_norm__(
-                        list(self.model.parameters()) + list(self.enc.parameters()) + list(self.summ.parameters()),
-                        self.cfg.grad_clip
-                    )
-                self.opt.step()
+        elif mode == "fixed_recency":
+            for j in range(L):                     # j=0 oldest ... j=L-1 most recent
+                w.append(lam ** (L - 1 - j))
 
-                for k in logs: logs[k] += stats[k]
-                count += 1
+        elif mode == "surprise":
+            # Start EMA from prefix; fall back to first in-window nll if prefix missing
+            ema = float(self.ema_prefix) if getattr(self, "ema_prefix", None) is not None else nll_seq[0]
+            for j, nll in enumerate(nll_seq):
+                decay = lam ** (L - 1 - j)
+                surprise = max(0.0, nll - ema)
+                wj = decay * math.exp(alpha * surprise)
+                w.append(wj)
+                # advance EMA causally
+                ema = (1.0 - ema_a) * ema + ema_a * nll
 
-        logs = {k: (v / max(1, count)) for k, v in logs.items()}
-        logs["train_sec"] = time.time() - t0
-        return logs
+        else:
+            w = [1.0] * L  # fallback
 
-    # --------- Algorithm 3: Chunk Stride (partial-window TBPTT) ---------
+        return torch.tensor(w, device=device, dtype=torch.float32).detach()
 
-    def train_chunk_stride(self, stream_iter: Iterator, steps: int) -> Dict[str, Any]:
-        '''
-        Accumulate weighted losses online within a window; at stride boundaries take an optimizer
-        step and reset accumulators; at window end do a final TBPTT step.
-        '''
-        t0 = time.time()
-        self.model.train(); self.enc.train(); self.summ.train()
 
-        W, S = self.cfg.W, self.cfg.S
-        s_prev = None
-        t_in_window = 0
-        Lacc = 0.0
-        Z = 0.0
 
-        logs = {"nll": 0.0, "kl": 0.0, "elbo": 0.0}
-        count = 0
-        window_stats_acc = {"nll": 0.0, "kl": 0.0}
-        window_n = 0
-        nll_for_weights: List[float] = []
-
-        for step, D in zip(range(1, steps + 1), stream_iter):
-            x_t, y_t, _ = D
-            x_t, y_t = x_t.to(self.device), y_t.to(self.device)
-            if s_prev is None:
-                s_prev = self.summ.init_state(batch_size=x_t.shape[0], device=self.device)
-
-            # Forward one step with graph
-            e_t = self.enc(x_t, y_t)
-            s_curr = self.summ(s_prev, e_t)
-
-            elbo_t, stats_t = self.model.elbo_step(
-                s_prev=s_prev, s_curr=s_curr, x_t=x_t, y_t=y_t,
-                beta=self.cfg.beta, structured=self.cfg.structured_kl
+    def _clip_and_step(self):
+        if self.cfg.grad_clip is not None:
+            torch.nn.utils.clip_grad_norm_(
+                list(self.model.parameters()) + list(self.enc.parameters()) + list(self.summ.parameters()),
+                self.cfg.grad_clip,
             )
-            # Accumulate stats
-            window_stats_acc["nll"] += float(stats_t["nll"])
-            window_stats_acc["kl"] += float(stats_t["kl"])
-            window_n += 1
-            nll_for_weights.append(float(stats_t["nll"]))
+        self.opt.step()
 
-            # Update weights for current window [1..t_in_window+1]
-            t_in_window += 1
-            if self.cfg.weighting == "fixed_recency":
-                weights = fixed_recency_weights(1, t_in_window, lam=self.cfg.recency_lambda)
-            elif self.cfg.weighting == "surprise_aware":
-                weights = surprise_aware_weights(1, t_in_window, nll_for_weights, self._nll_ema,
-                                                 lam=self.cfg.recency_lambda, alpha=self.cfg.surprise_alpha)
-            else:
-                raise ValueError(f"Unknown weighting: {self.cfg.weighting}")
-            w_last = weights[-1]  # weight for current tau=t
-            w_last = torch.tensor(w_last, device=self.device, dtype=elbo_t.dtype).detach()
+# ---------- Algorithm 1: Exact Window (stride-gated, no redundant rebuilds) ----------
 
-            # Update accumulators
-            if isinstance(Lacc, float):
-                Lacc = w_last * elbo_t
-            else:
-                Lacc = Lacc + w_last * elbo_t
-            Z = Z + w_last.item()
+    def train_exact_window(
+        self,
+        loader: Iterable[Tuple[torch.Tensor, torch.Tensor, Any]],
+        steps: Optional[int] = None,
+    ) -> Dict[str, float]:
+        """
+        Maintain:
+        - buffer_xy: FIFO of last W raw pairs (x,y).
+        - s_prefix: detached state BEFORE buffer[0] (i.e., at t_min - 1).
 
-            # Stride update on partial chunk (not at the end of the window)
-            if (t_in_window % S == 0) and (t_in_window < W):
-                loss = -(Lacc / max(Z, 1e-8))
-                self.opt.zero_grad(set_to_none=True)
-                loss.backward()
-                if self.cfg.grad_clip is not None and self.cfg.grad_clip > 0:
-                    nn.utils.clip_grad_norm__(
-                        list(self.model.parameters()) + list(self.enc.parameters()) + list(self.summ.parameters()),
-                        self.cfg.grad_clip
-                    )
-                self.opt.step()
-                # Reset accumulators (start a new chunk within the window)
-                Lacc = 0.0
-                Z = 0.0
-
-            # End of window => final TBPTT step, then detach state and start a new window
-            if (t_in_window == W) or (step == steps):
-                loss = -(Lacc / max(Z, 1e-8))
-                self.opt.zero_grad(set_to_none=True)
-                loss.backward()
-                if self.cfg.grad_clip is not None and self.cfg.grad_clip > 0:
-                    nn.utils.clip_grad_norm__(
-                        list(self.model.parameters()) + list(self.enc.parameters()) + list(self.summ.parameters()),
-                        self.cfg.grad_clip
-                    )
-                self.opt.step()
-                # Log window stats
-                elbo_avg = float((Lacc / max(Z, 1e-8)).detach().item()) if not isinstance(Lacc, float) else 0.0
-                logs["elbo"] += elbo_avg
-                logs["nll"] += window_stats_acc["nll"] / max(1, window_n)
-                logs["kl"] += window_stats_acc["kl"] / max(1, window_n)
-                count += 1
-
-                # Reset window
-                s_prev = s_curr.detach()
-                t_in_window = 0
-                Lacc = 0.0
-                Z = 0.0
-                window_stats_acc = {"nll": 0.0, "kl": 0.0}
-                window_n = 0
-                nll_for_weights = []
-
-        logs = {k: (v / max(1, count)) for k, v in logs.items()}
-        logs["train_sec"] = time.time() - t0
-        return logs
-
-    # --------- Algorithm 4: Approx Stride (micro-steps + window-end TBPTT) ---------
-
-    def train_approx_stride(self, stream_iter: Iterator, steps: int) -> Dict[str, Any]:
-        '''
-        Take cheap micro-updates every S steps by treating s_{t-1} as detached for that step (short horizon);
-        once per window: recompute last W and do TBPTT to correct bias.
-        '''
-        t0 = time.time()
+        For each new sample:
+        * push (x,y). If buffer exceeds W, pop oldest and advance s_prefix by that one
+            popped sample using current weights under no_grad().
+        Every S steps (or at stream end):
+        * rebuild the window graph once from s_prefix across buffer_xy, backprop, step.
+        We do NOT rebuild states again after the optimizer step.
+        """
         self.model.train(); self.enc.train(); self.summ.train()
 
-        W, S = self.cfg.W, self.cfg.S
+        W = int(self.cfg.window)
+        S = int(self.cfg.stride)
+        assert W >= 1 and S >= 1
 
-        # Ring buffer for window-end recompute
-        buffer: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-        s_det: Optional[torch.Tensor] = None
-        s_det_ring: List[torch.Tensor] = []
+        buffer_xy: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        s_prefix: Optional[torch.Tensor] = None  # detached state BEFORE buffer[0]
 
-        logs = {"nll": 0.0, "kl": 0.0, "elbo": 0.0}
-        count = 0
+        agg = {"nll": 0.0, "kl": 0.0, "elbo": 0.0}
+        count_updates = 0
+        step = 0
 
-        for step, D in zip(range(1, steps + 1), stream_iter):
-            # Always maintain the detached buffer/state for later TBPTT
-            s_det, triplet = self._advance_detached(s_det, D)
-            buffer.append(tuple(t.to(self.device) if isinstance(t, torch.Tensor) else t for t in triplet))
-            s_det_ring.append(s_det.clone().detach())
-            if len(buffer) > W:
-                buffer.pop(0)
-                s_det_ring.pop(0)
+        for epoch in range(self.cfg.epochs):
+            for D in loader:
+                step += 1
+                if steps is not None and step > steps:
+                    break
 
-            # Micro-step every S steps (short-horizon, treat s_{t-1} as detached just for this step)
-            if (step % S == 0) and (len(buffer) < W):
-                x_t, y_t, e_t = buffer[-1]
-                s_prev = s_det_ring[-2] if len(s_det_ring) >= 2 else self.summ.init_state(1, device=self.device)
-                s_prev = s_prev.detach()
-                s_curr = self.summ(s_prev, e_t)  # build a small graph for current transition
+                # 1) append RAW (x,y). do NOT cache encodings.
+                x_t, y_t, _ = D
+                x_t = x_t.to(self.device)
+                y_t = y_t.to(self.device)
+                buffer_xy.append((x_t, y_t))
 
-                elbo_t, stats_t = self.model.elbo_step(
-                    s_prev=s_prev, s_curr=s_curr, x_t=x_t, y_t=y_t,
-                    beta=self.cfg.beta, structured=self.cfg.structured_kl
+                # initialize s_prefix lazily to the "pre-window" state
+                if s_prefix is None:
+                    s_prefix = self.summ.init_state(batch_size=x_t.shape[0], device=self.device)
+
+                # 2) if window overflow, pop oldest and advance s_prefix by exactly that sample
+                if len(buffer_xy) > W:
+                    x_old, y_old = buffer_xy.pop(0)
+                    s_prefix = self._advance_prefix_on_pop(s_prefix, x_old, y_old)
+
+                # 3) stride-gated update (also update at stream end)
+                do_update = (step % S == 0) or (steps is not None and step == steps)
+                if not do_update:
+                    continue
+
+                if len(buffer_xy) == 0:
+                    continue  # nothing to optimize yet
+
+                # build graph from s_prefix across buffer_xy with current weights
+                s_start = s_prefix.detach() if s_prefix is not None else self.summ.init_state(
+                    batch_size=buffer_xy[0][0].shape[0], device=self.device
                 )
-                loss = -elbo_t
-                self.opt.zero_grad(set_to_none=True)
-                loss.backward()
-                if self.cfg.grad_clip is not None and self.cfg.grad_clip > 0:
-                    nn.utils.clip_grad_norm__(
-                        list(self.model.parameters()) + list(self.enc.parameters()) + list(self.summ.parameters()),
-                        self.cfg.grad_clip
-                    )
-                self.opt.step()
 
-            # At window end (or last step): recompute the window and do proper TBPTT
-            if (len(buffer) == W) or (step == steps):
-                s_start = s_det_ring[0] if len(s_det_ring) > 0 else self.summ.init_state(1, device=self.device)
-                loss, stats = self._compute_window_objective(buffer, s_start.detach(), beta_t=self.cfg.beta)
+                loss, stats = self._compute_window_objective(
+                    buffer_xy, s_start, beta_t=self.cfg.beta
+                )
 
                 self.opt.zero_grad(set_to_none=True)
                 loss.backward()
-                if self.cfg.grad_clip is not None and self.cfg.grad_clip > 0:
-                    nn.utils.clip_grad_norm__(
-                        list(self.model.parameters()) + list(self.enc.parameters()) + list(self.summ.parameters()),
-                        self.cfg.grad_clip
+                self._clip_and_step()
+
+                # NOTE: do NOT rebuild s_prefix here. It will be advanced next time the window slides.
+
+                # logging
+                agg["nll"] += stats["nll"]; agg["kl"] += stats["kl"]; agg["elbo"] += stats["elbo"]
+                count_updates += 1
+                if count_updates % max(1, self.cfg.log_every) == 0:
+                    print(f"[Exact S={S}] upds={count_updates}  "
+                        f"nll={agg['nll']/count_updates:.3f}  "
+                        f"kl={agg['kl']/count_updates:.3f}  "
+                        f"elbo={agg['elbo']/count_updates:.3f}")
+
+            if steps is not None and step > steps:
+                break
+
+        return {k: v / max(1, count_updates) for k, v in agg.items()}
+
+
+
+    # ---------- Algorithm 2: Chunk TBPTT (length C) ----------
+
+    def train_chunk(
+        self,
+        loader: Iterable[Tuple[torch.Tensor, torch.Tensor, Any]],
+        steps: Optional[int] = None,
+    ) -> Dict[str, float]:
+        """
+        Process in chunks of length C. Within a chunk, build a single graph over the chunk
+        by re-encoding live; backprop once; after the step, detach the final state to form
+        the prefix for the next chunk.
+        """
+        self.model.train(); self.enc.train(); self.summ.train()
+
+        C = int(self.cfg.chunk_len)
+        assert C >= 1
+
+        s_prev: Optional[torch.Tensor] = None
+        chunk_xy: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        agg = {"nll": 0.0, "kl": 0.0, "elbo": 0.0}
+        count_updates = 0
+        step = 0
+
+        for epoch in range(self.cfg.epochs):
+            for D in loader:
+                step += 1
+                if steps is not None and step > steps:
+                    break
+
+                # collect raw pairs
+                _, pair = self._advance_detached_raw(s_prev, D)  # returns new detached passing, but we don't use it here
+                x_t, y_t = pair
+                chunk_xy.append((x_t, y_t))
+
+                if len(chunk_xy) == C or (steps is not None and step == steps):
+                    # build from s_start (detached)
+                    if s_prev is None:
+                        s_start = self.summ.init_state(batch_size=chunk_xy[0][0].shape[0], device=self.device)
+                    else:
+                        s_start = s_prev.detach()
+
+                    loss, stats = self._compute_window_objective(chunk_xy, s_start, beta_t=self.cfg.beta)
+                    self.opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    self._clip_and_step()
+
+                    # update s_prev by rolling forward with no grad (current weights)
+                    with torch.no_grad():
+                        s_prev = s_start
+                        for (x_c, y_c) in chunk_xy:
+                            e_c = self.enc(x_c, y_c)
+                            s_prev = self.summ(s_prev, e_c).detach()
+
+                    # clear chunk
+                    chunk_xy.clear()
+
+                    # logging
+                    agg["nll"] += stats["nll"]; agg["kl"] += stats["kl"]; agg["elbo"] += stats["elbo"]
+                    count_updates += 1
+                    if count_updates % max(1, self.cfg.log_every) == 0:
+                        print(f"[Chunk] upds={count_updates}  nll={agg['nll']/count_updates:.3f}  "
+                              f"kl={agg['kl']/count_updates:.3f}  elbo={agg['elbo']/count_updates:.3f}")
+
+            if steps is not None and step > steps:
+                break
+
+        return {k: v / max(1, count_updates) for k, v in agg.items()}
+
+    # ---------- Algorithm 3: Approx (micro-steps every S) + Corrective window TBPTT ----------
+
+    def train_approx_stride(
+        self,
+        loader: Iterable[Tuple[torch.Tensor, torch.Tensor, Any]],
+        steps: Optional[int] = None,
+    ) -> Dict[str, float]:
+        """
+        Maintain a rolling buffer of length W with RAW (x,y).
+        - Micro-step every S: do a single-step ELBO using current weights (re-encode live).
+        - Window-end (buffer==W or stream end): do a full-window corrective pass, step, and
+          rebuild detached ring so prefix aligns with current weights.
+        """
+        self.model.train(); self.enc.train(); self.summ.train()
+
+        W = int(self.cfg.window)
+        S = int(self.cfg.stride)
+        assert W >= 1 and S >= 1
+
+        buffer_xy: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        s_det_ring: List[torch.Tensor] = []
+        s_det: Optional[torch.Tensor] = None
+
+        agg = {"nll": 0.0, "kl": 0.0, "elbo": 0.0}
+        count_updates = 0
+        step = 0
+
+        for epoch in range(self.cfg.epochs):
+            for D in loader:
+                step += 1
+                if steps is not None and step > steps:
+                    break
+
+                # append raw pair and advance detached running state
+                s_det, pair = self._advance_detached_raw(s_det, D)
+                buffer_xy.append(pair)
+                if len(buffer_xy) > W:
+                    buffer_xy.pop(0)
+                s_det_ring = self._rebuild_detached_ring(buffer_xy)
+
+                # Micro-step every S (single-step ELBO around the latest element)
+                if (len(buffer_xy) >= 1) and (step % S == 0):
+                    x_t, y_t = buffer_xy[-1]
+                    # pick detached prefix: previous state or init
+                    if len(s_det_ring) >= 2:
+                        s_prev = s_det_ring[-2].detach()
+                    else:
+                        s_prev = self.summ.init_state(batch_size=x_t.shape[0], device=self.device)
+
+                    # live re-encode and step once
+                    e_t = self.enc(x_t, y_t)
+                    s_curr = self.summ(s_prev, e_t)
+                    elbo_t, stats_t = self.model.elbo_step(
+                        s_prev=s_prev,
+                        s_curr=s_curr,
+                        x_t=x_t,
+                        y_t=y_t,
+                        beta=self.cfg.beta,
+                        structured=self.cfg.structured_kl,
                     )
-                self.opt.step()
+                    loss_t = -elbo_t
+                    self.opt.zero_grad(set_to_none=True)
+                    loss_t.backward()
+                    self._clip_and_step()
+                    # (optional) you could refresh only the tail; we refresh at window-end below.
 
-                for k in logs: logs[k] += stats[k]
-                count += 1
+                # Window-end corrective TBPTT
+                if (len(buffer_xy) == W) or (steps is not None and step == steps):
+                    s_start = s_det_ring[0] if len(s_det_ring) > 0 else None
+                    loss, stats = self._compute_window_objective(buffer_xy, s_start, beta_t=self.cfg.beta)
+                    self.opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    self._clip_and_step()
 
-        logs = {k: (v / max(1, count)) for k, v in logs.items()}
-        logs["train_sec"] = time.time() - t0
-        return logs
+                    # refresh detached ring using current weights
+                    s_det_ring = self._rebuild_detached_ring(buffer_xy)
+
+                    # logging
+                    agg["nll"] += stats["nll"]; agg["kl"] += stats["kl"]; agg["elbo"] += stats["elbo"]
+                    count_updates += 1
+                    if count_updates % max(1, self.cfg.log_every) == 0:
+                        print(f"[Approx] upds={count_updates}  nll={agg['nll']/count_updates:.3f}  "
+                              f"kl={agg['kl']/count_updates:.3f}  elbo={agg['elbo']/count_updates:.3f}")
+
+            if steps is not None and step > steps:
+                break
+
+        return {k: v / max(1, count_updates) for k, v in agg.items()}
+
+    # ---------- convenience ----------
+
+    def run_epoch(
+        self,
+        algo: str,
+        loader: Iterable[Tuple[torch.Tensor, torch.Tensor, Any]],
+        steps: Optional[int] = None,
+    ) -> Dict[str, float]:
+        algo = algo.lower()
+        if algo == "exact":
+            return self.train_exact_window(loader, steps=steps)
+        elif algo == "chunk":
+            return self.train_chunk(loader, steps=steps)
+        elif algo == "approx":
+            return self.train_approx_stride(loader, steps=steps)
+        else:
+            raise ValueError(f"Unknown algo: {algo}. Choose from: exact, chunk, approx.")

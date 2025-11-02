@@ -25,8 +25,8 @@ except Exception:
     from models.backbones.gru_summarizer import GRUSummarizer, Enc  # type: ignore
     from data.synthetic_e1 import SyntheticE1  # type: ignore
 
-from algorithms import LTTrainer, WindowCfg  # same directory
-
+from algorithms import LatentTrackTrainer, TrainerCfg
+from utils.timing import wrap_trainer_for_timing
 
 def make_predictor_template(x_dim: int, y_dim: int):
     return nn.Sequential(
@@ -41,6 +41,7 @@ def main():
     p.add_argument("--algo", type=str, default="exact", choices=["exact", "chunk", "approx"],
                    help="Training algorithm: exact (Alg.1), chunk (Alg.3), approx (Alg.4).")
     p.add_argument("--structured", action="store_true", help="Use Structured ELBO (expected transition KL).")
+    p.add_argument("--kl_mc", type=int, default=3, help="Number of samples used in structured ELBO.")
     p.add_argument("--W", type=int, default=256, help="Window length.")
     p.add_argument("--S", type=int, default=1, help="Stride for updates/micro-steps.")
     p.add_argument("--weighting", type=str, default="fixed_recency", choices=["fixed_recency", "surprise_aware"])
@@ -57,14 +58,16 @@ def main():
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = p.parse_args()
 
+    args.structured = True
+
     torch.manual_seed(args.seed)
 
     # Data (batch_size=1 to keep causal state semantics clean)
     ds = SyntheticE1(T=args.T, seed=args.seed)
     loader = DataLoader(ds, batch_size=1, num_workers=0)
 
-    # Encoder + Summarizer
-    x_dim, y_dim, s_dim = 1, 1, 64
+    # Encoder + Summarizer + Latent
+    x_dim, y_dim, s_dim, z_dim = 1, 1, 64, 8
     enc_dim = 32
     enc = Enc(x_dim=x_dim, y_dim=y_dim, enc_dim=enc_dim).to(args.device)
     summ = GRUSummarizer(in_dim=enc_dim, hidden_dim=s_dim).to(args.device)
@@ -73,8 +76,10 @@ def main():
     predictor_template = make_predictor_template(x_dim, y_dim)
     lt = LatentTrack(
         s_dim=s_dim, x_dim=x_dim, y_dim=y_dim,
-        z_dim=8, K=args.K,
-        predictor=predictor_template
+        z_dim=z_dim, K=args.K,
+        predictor=predictor_template,
+        structured=args.structured,
+        kl_mc=args.kl_mc
     ).to(args.device)
 
     opt = torch.optim.Adam(
@@ -82,19 +87,22 @@ def main():
         lr=args.lr
     )
 
-    cfg = WindowCfg(
+    cfg = TrainerCfg(
         W=args.W, S=args.S,
         weighting=args.weighting,
         recency_lambda=args.recency_lambda,
         surprise_alpha=args.surprise_alpha,
         ema_alpha=args.ema_alpha,
         structured_kl=args.structured,
+        kl_mc = args.kl_mc,
         beta=args.beta,
         K=args.K,
         grad_clip=args.grad_clip
     )
 
-    trainer = LTTrainer(lt, enc, summ, opt, args.device, cfg)
+    trainer = LatentTrackTrainer(lt, enc, summ, opt, cfg, args.device)
+
+    wrap_trainer_for_timing(trainer, steps_default=args.T)
 
     # Choose algorithm
     algo = args.algo
@@ -105,7 +113,7 @@ def main():
         if algo == "exact":
             logs = trainer.train_exact_window(stream_iter, steps=args.T)
         elif algo == "chunk":
-            logs = trainer.train_chunk_stride(stream_iter, steps=args.T)
+            logs = trainer.train_chunk(stream_iter, steps=args.T)
         elif algo == "approx":
             logs = trainer.train_approx_stride(stream_iter, steps=args.T)
         else:

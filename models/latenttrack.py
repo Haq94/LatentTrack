@@ -1,3 +1,4 @@
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -21,6 +22,19 @@ class PosteriorHead(nn.Module):
         h = self.net(s.squeeze(0) if s.dim() == 3 else s)
         mu, log_sigma = torch.chunk(h, 2, dim=-1)
         return mu, log_sigma.clamp(-4, 3)
+    
+class TransitionHead(nn.Module):
+    def __init__(self, s_dim, z_dim):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(s_dim + z_dim, 2 * z_dim)
+        )
+    def forward(self, s, z_prev):
+        if s.dim() == 3: s = s.squeeze(0)
+        h = self.net(torch.cat([s, z_prev], dim=-1))
+        mu, log_sigma = torch.chunk(h, 2, dim=-1)
+        return mu, log_sigma.clamp(-4, 3)
+
 
 def _extract_linear_shapes_from_predictor(predictor, y_dim):
     """
@@ -47,12 +61,17 @@ class LatentTrack(nn.Module):
       - ELBO with MC over q(z_t | D_{1:t})
     """
     def __init__(self, s_dim, x_dim, y_dim, z_dim=8, K=4,
-                 backbone=None, predictor=None, lt_head_only=False):
+                 backbone=None, predictor=None, lt_head_only=False, structured=False, kl_mc=3):
         super().__init__()
-        self.z_dim, self.K, self.lt_head_only = z_dim, K, lt_head_only
+        self.z_dim, self.K, self.lt_head_only, self.structured = z_dim, K, lt_head_only, structured
         self.backbone = backbone
-        self.prior = PriorHead(s_dim, z_dim)
         self.posterior = PosteriorHead(s_dim, z_dim)
+        if structured:
+            self.kl_mc = kl_mc
+            self.transition = TransitionHead(s_dim, z_dim)
+        else:
+            self.prior = PriorHead(s_dim, z_dim)
+
         self.y_dim = y_dim
         self.x_dim = x_dim
 
@@ -83,6 +102,10 @@ class LatentTrack(nn.Module):
 
     def posterior_dist(self, s_curr):
         mu, log_sigma = self.posterior(s_curr)
+        return torch.distributions.Normal(mu, torch.exp(log_sigma))
+    
+    def transition_dist(self, s_prev, z_prev):
+        mu, log_sigma = self.transition(s_prev, z_prev)
         return torch.distributions.Normal(mu, torch.exp(log_sigma))
 
     # ---- LT-head apply ----
@@ -125,8 +148,12 @@ class LatentTrack(nn.Module):
 
     # ---- training step ----
     def elbo_step(self, s_prev, s_curr, x_t, y_t, beta=1.0, structured=False):
-        q = self.posterior_dist(s_curr)  # q(z_t | D_{1:t})
-        p = self.prior_dist(s_prev)      # p(z_t | D_{1:t-1})
+        q = self.posterior_dist(s_curr)      # q(z_t | D_{1:t})
+        if structured:
+            kl_mc = self.kl_mc
+            qm1 = self.posterior_dist(s_prev)     # q(z_{t-1} | D_{1:t-1})
+        else:
+            p = self.prior_dist(s_prev)      # p(z_t | D_{1:t-1})
 
         K = self.K
         nll_sum = 0.0
@@ -140,10 +167,31 @@ class LatentTrack(nn.Module):
             nll_sum = nll_sum + nll_gaussian(y_t, mu, log_sigma)
 
         E_nll = nll_sum / K
-        kl = torch.distributions.kl.kl_divergence(q, p).sum(-1).mean()
+        if structured:
+            kl = self.expected_kl_to_transition(q=q, qm1=qm1, s_prev=s_prev, mc=kl_mc)
+        else:
+            kl = torch.distributions.kl.kl_divergence(q, p).sum(-1).mean()
         elbo = -(E_nll + beta * kl)
         stats = {"nll": float(E_nll.detach()), "kl": float(kl.detach()), "elbo": float(elbo.detach())}
         return elbo, stats
+
+    # ---- helper: expected KL to transition p(z_t | z_{t-1}, s_{t-1}) ----
+    def expected_kl_to_transition(self, q, qm1, s_prev, mc: int):
+        """
+        E_{z_{t-1} ~ q_tm1}[ KL( q_t || p(· | z_{t-1}, s_prev) ) ]
+        q:     Normal(...), posterior at t  = q(z_t | s_t)
+        qm1:   Normal(...), posterior at t-1= q(z_{t-1} | s_{t-1})
+        s_prev: [B, s_dim]
+        mc:    # of z_{t-1} samples for the expectation
+        """
+        kl_acc = 0.0
+        for _ in range(mc):
+            z_prev = qm1.rsample()                      # [B, z_dim]
+            p_t    = self.transition_dist(s_prev, z_prev) # Normal over z_t
+            # KL is per-dimension; sum over z-dim, mean over batch
+            kl_acc = kl_acc + torch.distributions.kl.kl_divergence(q, p_t).sum(-1).mean()
+        return kl_acc / mc
+
 
     # ---- deployment ----
     @torch.no_grad()
