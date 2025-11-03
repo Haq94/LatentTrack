@@ -44,7 +44,7 @@ def main():
     p.add_argument("--kl_mc", type=int, default=3, help="Number of samples used in structured ELBO.")
     p.add_argument("--W", type=int, default=256, help="Window length.")
     p.add_argument("--S", type=int, default=1, help="Stride for updates/micro-steps.")
-    p.add_argument("--weighting", type=str, default="fixed_recency", choices=["fixed_recency", "surprise_aware"])
+    p.add_argument("--weighting", type=str, default="fixed_recency", choices=["fixed_recency", "surprise"])
     p.add_argument("--recency_lambda", type=float, default=1.0, help="Lambda for fixed recency weights.")
     p.add_argument("--surprise_alpha", type=float, default=1.0, help="Alpha for surprise-aware weights.")
     p.add_argument("--ema_alpha", type=float, default=0.05, help="EMA smoothing for surprise-aware weights.")
@@ -58,7 +58,15 @@ def main():
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = p.parse_args()
 
+    args.algo = "chunk"
+    args.W =3
+    args.S = 1
     args.structured = True
+    args.kl_mc = 3
+    args.weighting = "surprise"
+    args.recency_lambda = 0.5
+    args.suprise_alpha = 0.7
+    args.ema_alpha = 0.05
 
     torch.manual_seed(args.seed)
 

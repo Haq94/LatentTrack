@@ -1,0 +1,59 @@
+LatentTrack Review – Trainer/Algorithm Critique and Checklist
+========================================================
+
+Summary:
+The exact training loop is solid. The remaining issues lie mostly in structured deployment,
+surprise weighting, and redundancy in the chunk/approx loops. Below is a detailed critique and
+a concise checklist for next edits.
+
+Key Problems / Critiques
+------------------------
+1. Structured + deployment crash
+   - `predict_mixture` always calls `self.prior_dist(s_prev)`, but `self.prior` doesn’t exist when
+     `structured=True`. Create the prior head regardless, or branch the deploy path to use
+     the transition head (sample z_{t-1} -> transition_dist -> z_t).
+
+2. Surprise-aware weighting never activates
+   - CLI flag mismatch: trainer expects `"surprise"` but CLI uses `"surprise_aware"`.
+     Update `_compute_window_weights` to accept both.
+
+3. CLI override bug
+   - In `train_latenttrack.py`, `args.structured = True` overrides user input. Remove it.
+
+4. Approx trainer inefficiency
+   - `_rebuild_detached_ring(buffer_xy)` runs every micro-step; move it to the
+     window-end TBPTT block only.
+
+5. Chunk trainer redundancy
+   - Double encoding: `_advance_detached_raw` encodes once, `_compute_window_objective`
+     encodes again. Avoid the first or reuse encoder outputs.
+
+6. Structured KL gradients
+   - Expected KL outer expectation should not backprop into q_{t-1}.
+     Detach `s_prev` or the sample for stability.
+
+7. Train–deploy mismatch
+   - Structured training but marginal-prior deployment. Either always keep a prior head
+     or form a predictive mixture using transition at inference.
+
+8. Logging hides regime transitions
+   - Cumulative means flatten dynamics. Add instantaneous or rolling averages.
+
+Minor / Hygiene
+---------------
+- Clamp range consistency (-4,3) vs (-5,2).
+- Remove unused `TrainerCfg.K` or wire it into model init.
+- Print steps/sec & ms/step from timing wrapper.
+- Reference paper algorithm numbers in trainer docstrings for clarity.
+
+Checklist
+----------
+[ ] Remove `args.structured = True` in train_latenttrack.py
+[ ] Accept both "surprise" and "surprise_aware" in _compute_window_weights
+[ ] Ensure predict_mixture works in structured=True mode
+[ ] Move _rebuild_detached_ring to window-end in train_approx_stride
+[ ] Remove double encoding in train_chunk
+[ ] Detach q_{t-1} in expected_kl_to_transition
+[ ] Add rolling/EMA logging in all trainers
+[ ] Verify structured_kl and kl_mc flow from cfg
+[ ] Decide on and unify log_sigma clamp range

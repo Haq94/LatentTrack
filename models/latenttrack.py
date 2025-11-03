@@ -184,7 +184,7 @@ class LatentTrack(nn.Module):
         s_prev: [B, s_dim]
         mc:    # of z_{t-1} samples for the expectation
         """
-        kl_acc = 0.0
+        kl_acc = torch.zeros((), device=s_prev.device, dtype=q.loc.dtype)
         for _ in range(mc):
             z_prev = qm1.rsample()                      # [B, z_dim]
             p_t    = self.transition_dist(s_prev, z_prev) # Normal over z_t
@@ -195,24 +195,75 @@ class LatentTrack(nn.Module):
 
     # ---- deployment ----
     @torch.no_grad()
-    def predict_mixture(self, s_prev, x_t):
-        """Return predictive mean/variance via prior sampling."""
-        p = self.prior_dist(s_prev)
+    def predict_mixture(self, s_prev, x_t, *, use_structured_if_available=True, K=None, Mc=None):
+        """
+        Predictive mean/var via prior sampling.
+        - If a marginal prior head exists (self.prior) and use_structured_if_available=False,
+        use p(z_t | s_{t-1}) (fast path).
+        - Otherwise (structured mode), approximate the CK mixture by sampling
+        z_{t-1} ~ q(z_{t-1} | s_{t-1}) and pushing through the transition.
+
+        Args:
+            s_prev:   [B, s_dim]
+            x_t:      [B, x_dim]
+            use_structured_if_available: prefer transition-based predictive when possible
+            K:        number of z_t samples for mixture (defaults to self.K)
+            Mc:       number of z_{t-1} samples for structured predictive (defaults to self.K)
+        """
+        K  = K  or self.K
+        Mc = Mc or self.K
+        B  = s_prev.shape[0]
+
         mus, vars_ = [], []
-        for _ in range(self.K):
-            z = p.sample()
-            theta = self.hyper(z)
+
+        # Branch 1: fast marginal prior if available and allowed
+        if hasattr(self, "prior") and (not use_structured_if_available):
+            p = self.prior_dist(s_prev)  # p(z_t | s_{t-1})
+            # Vectorized sampling: [K,B,z]
+            z = p.sample((K,))
+            z = z.reshape(K*B, -1)
+            theta = self.hyper(z)  # [K*B, out_params]
+            # Apply predictor head/full in a vectorized way
             if self.lt_head_only:
-                mu, log_sigma = self._apply_lt_head(x_t, theta)
+                mu, log_sigma = self._apply_lt_head(x_t.repeat(K, 1), theta)
             else:
-                mu, log_sigma = self._apply_lt_full(x_t, theta)
-            mus.append(mu)
-            vars_.append(torch.exp(2 * log_sigma))
-        mu_stack = torch.stack(mus, dim=0)     # (K,B,y)
-        var_stack = torch.stack(vars_, dim=0)  # (K,B,y)
-        mean = mu_stack.mean(0)
-        var = var_stack.mean(0) + mu_stack.var(0, unbiased=False)
+                mu, log_sigma = self._apply_lt_full(x_t.repeat(K, 1), theta)
+            mu = mu.view(K, B, -1)
+            var = (2.0 * log_sigma).exp().view(K, B, -1)
+
+        else:
+            # Branch 2: structured predictive (CK mixture via transition)
+            # q(z_{t-1} | s_{t-1}); detach is irrelevant under no_grad(), but mirrors training
+            q_tm1 = self.posterior_dist(s_prev)
+            # Sample Mc different z_{t-1}; for each, one z_t via transition (or do K each if you prefer)
+            # Here we do K total z_t by pairing each z_prev with one z_t until we reach K
+            z_prev = q_tm1.sample((Mc,))           # [Mc,B,z]
+            # If you want exactly K, tile or trim:
+            if Mc < K:
+                reps = (K + Mc - 1) // Mc
+                z_prev = z_prev.repeat(reps, 1, 1) # [>=K,B,z]
+            z_prev = z_prev[:K]                     # [K,B,z]
+
+            # Now transition to z_t
+            mu_list, var_list = [], []
+            for k in range(K):
+                p_t = self.transition_dist(s_prev, z_prev[k])  # p(z_t | z_{t-1}^{(k)}, s_{t-1})
+                z_t = p_t.sample()                             # [B,z]
+                theta = self.hyper(z_t)
+                if self.lt_head_only:
+                    mu_k, log_sigma_k = self._apply_lt_head(x_t, theta)
+                else:
+                    mu_k, log_sigma_k = self._apply_lt_full(x_t, theta)
+                mu_list.append(mu_k)
+                var_list.append((2.0 * log_sigma_k).exp())
+            mu = torch.stack(mu_list, dim=0)   # [K,B,y]
+            var = torch.stack(var_list, dim=0) # [K,B,y]
+
+        # Mixture-of-Gaussians predictive moments
+        mean = mu.mean(0)                               # [B,y]
+        var  = var.mean(0) + mu.var(0, unbiased=False)  # [B,y]
         return mean, var
+
 
 # ---------- __main__: regression script ----------
 if __name__ == "__main__":

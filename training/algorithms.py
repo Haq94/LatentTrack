@@ -231,22 +231,49 @@ class LatentTrackTrainer:
                 w.append(lam ** (L - 1 - j))
 
         elif mode == "surprise":
-            # Start EMA from prefix; fall back to first in-window nll if prefix missing
-            ema = float(self.ema_prefix) if getattr(self, "ema_prefix", None) is not None else nll_seq[0]
+            # small number
+            eps   = 1e-12
+
+            L = len(nll_seq)
+            w = []
+
+            # initialize EMA from prefix if available
+            ema = float(self.ema_prefix) if getattr(self, "ema_prefix", None) is not None else float(nll_seq[0])
+
+            # 1) collect log-weights safely
+            log_ws = []
+            log_lam = 0.0 if abs(lam - 1.0) < 1e-12 else math.log(max(lam, eps))
             for j, nll in enumerate(nll_seq):
-                decay = lam ** (L - 1 - j)
-                surprise = max(0.0, nll - ema)
-                wj = decay * math.exp(alpha * surprise)
-                w.append(wj)
+                # causal surprise
+                surprise = nll - ema
+                if surprise < 0.0:
+                    surprise = 0.0
+                # optionally clip extreme surprises (defensive; rarely needed with log-sum-exp)
+                # s_clip = 50.0 / max(alpha, eps)  # ~exp(50) cap if you want
+                # surprise = min(surprise, s_clip)
+
+                # recency decay in log-space
+                # decay = lam ** (L - 1 - j)  =>  log_decay = (L-1-j) * log(lam)
+                log_decay = (L - 1 - j) * log_lam
+
+                # raw log-weight
+                log_wj = log_decay + alpha * surprise
+                log_ws.append(log_wj)
+
                 # advance EMA causally
                 ema = (1.0 - ema_a) * ema + ema_a * nll
+
+            # 2) stabilize: subtract max then exp (log-sum-exp)
+            m = max(log_ws)
+            w = [math.exp(lw - m) for lw in log_ws]
+
+            # (optional) carry EMA across windows
+            self.ema_prefix = ema
 
         else:
             w = [1.0] * L  # fallback
 
         return torch.tensor(w, device=device, dtype=torch.float32).detach()
-
-
 
     def _clip_and_step(self):
         if self.cfg.grad_clip is not None:
