@@ -12,19 +12,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-# Local imports (assume repo-like layout); fall back to relative paths if running standalone.
-try:
-    from models.latenttrack import LatentTrack
-    from models.backbones.gru_summarizer import GRUSummarizer, Enc
-    from data.synthetic_e1 import SyntheticE1
-except Exception:
-    # If not in a package context, attempt relative path hacks
-    import sys
-    sys.path.append(str(Path(__file__).resolve().parent))
-    from latenttrack import LatentTrack  # type: ignore
-    from models.backbones.gru_summarizer import GRUSummarizer, Enc  # type: ignore
-    from data.synthetic_e1 import SyntheticE1  # type: ignore
+# Local imports 
 
+from models.latenttrack import LatentTrack
+from models.backbones.gru_summarizer import GRUSummarizer, Enc
+from data.synthetic_e1 import SyntheticE1
 from algorithms import LatentTrackTrainer, TrainerCfg
 from utils.timing import wrap_trainer_for_timing
 
@@ -58,14 +50,15 @@ def main():
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = p.parse_args()
 
-    args.algo = "chunk"
-    args.W =3
-    args.S = 1
-    args.structured = True
+    args.epochs = 2
+    args.algo = "approx"
+    args.W = 4
+    args.S = 2
+    args.structured = False
     args.kl_mc = 3
     args.weighting = "surprise"
     args.recency_lambda = 0.5
-    args.suprise_alpha = 0.7
+    args.surprise_alpha = 0.7
     args.ema_alpha = 0.05
 
     torch.manual_seed(args.seed)
@@ -96,6 +89,7 @@ def main():
     )
 
     cfg = TrainerCfg(
+        epochs=args.epochs,
         W=args.W, S=args.S,
         weighting=args.weighting,
         recency_lambda=args.recency_lambda,
@@ -121,7 +115,7 @@ def main():
         if algo == "exact":
             logs = trainer.train_exact_window(stream_iter, steps=args.T)
         elif algo == "chunk":
-            logs = trainer.train_chunk(stream_iter, steps=args.T)
+            logs = trainer.train_chunk_stride(stream_iter, steps=args.T)
         elif algo == "approx":
             logs = trainer.train_approx_stride(stream_iter, steps=args.T)
         else:
