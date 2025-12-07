@@ -195,7 +195,7 @@ class LatentTrack(nn.Module):
 
     # ---- deployment ----
     @torch.no_grad()
-    def predict_mixture(self, s_prev, x_t, *, use_structured_if_available=True, K=None, Mc=None):
+    def predict_mixture(self, s_prev, x_t, *, use_structured_if_available=True, K=None, mc=None):
         """
         Predictive mean/var via prior sampling.
         - If a marginal prior head exists (self.prior) and use_structured_if_available=False,
@@ -208,10 +208,10 @@ class LatentTrack(nn.Module):
             x_t:      [B, x_dim]
             use_structured_if_available: prefer transition-based predictive when possible
             K:        number of z_t samples for mixture (defaults to self.K)
-            Mc:       number of z_{t-1} samples for structured predictive (defaults to self.K)
+            mc:       number of z_{t-1} samples for structured predictive (defaults to self.K)
         """
         K  = K  or self.K
-        Mc = Mc or self.K
+        mc = mc or self.K
         B  = s_prev.shape[0]
 
         mus, vars_ = [], []
@@ -237,10 +237,10 @@ class LatentTrack(nn.Module):
             q_tm1 = self.posterior_dist(s_prev)
             # Sample Mc different z_{t-1}; for each, one z_t via transition (or do K each if you prefer)
             # Here we do K total z_t by pairing each z_prev with one z_t until we reach K
-            z_prev = q_tm1.sample((Mc,))           # [Mc,B,z]
+            z_prev = q_tm1.sample((mc,))           # [Mc,B,z]
             # If you want exactly K, tile or trim:
-            if Mc < K:
-                reps = (K + Mc - 1) // Mc
+            if mc < K:
+                reps = (K + mc - 1) // mc
                 z_prev = z_prev.repeat(reps, 1, 1) # [>=K,B,z]
             z_prev = z_prev[:K]                     # [K,B,z]
 
@@ -259,10 +259,12 @@ class LatentTrack(nn.Module):
             mu = torch.stack(mu_list, dim=0)   # [K,B,y]
             var = torch.stack(var_list, dim=0) # [K,B,y]
 
-        # Mixture-of-Gaussians predictive moments
-        mean = mu.mean(0)                               # [B,y]
-        var  = var.mean(0) + mu.var(0, unbiased=False)  # [B,y]
-        return mean, var
+            return mu, var
+
+        # # Mixture-of-Gaussians predictive moments
+        # mean = mu.mean(0)                               # [B,y]
+        # var  = var.mean(0) + mu.var(0, unbiased=False)  # [B,y]
+        # return mean, var
 
 
 # ---------- __main__: regression script ----------

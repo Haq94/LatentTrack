@@ -583,7 +583,7 @@ class LatentTrackTrainer:
             end_of_stream = (steps is not None and t == steps)
 
             do_wind_update = (buffer_full and (t % W == 0)) or end_of_stream
-            do_micro_update   = (t % S == 0) and not do_wind_update             
+            do_micro_update = (t % S == 0) and not do_wind_update             
 
             # ---- Micro-step every S (no recompute; horizon ~1) ----
             if do_micro_update and (len(buffer_xy) > 0):

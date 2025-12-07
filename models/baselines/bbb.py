@@ -10,11 +10,21 @@ import torch.nn.functional as F
 def _softplus(x):  # numerically stable softplus
     return F.softplus(x)
 
+def gaussian_kl_std_normal(mu, sigma, eps: float = 1e-8):
+    """
+    KL[ N(mu, sigma^2) || N(0, I) ] summed over parameter dims.
+    If mu/sigma are (B, D, ...) -> returns (B,).
+    If they are (D, ...)       -> returns scalar.
+    """
+    var = sigma * sigma
+    kl = 0.5 * (mu.pow(2) + var - (var + eps).log() - 1.0)  # same shape as mu/sigma
 
-def gaussian_kl_std_normal(mu: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
-    """KL( N(mu,sigma^2) || N(0, I) ) summed over last dim."""
-    kl = 0.5 * (mu.pow(2) + sigma.pow(2) - 1.0 - (2.0 * torch.log(torch.clamp(sigma, 1e-8))).clamp(min=-50, max=50))
-    return kl.flatten(1).sum(-1)  # sum over dims, keep batch dim
+    if kl.dim() <= 1:
+        # 0D or 1D (e.g., bias vector or single scalar) -> scalar
+        return kl.sum()
+    else:
+        # Has a leading batch dim -> sum over remaining dims, keep batch
+        return kl.flatten(1).sum(-1) # sum over dims, keep batch dim
 
 
 class BayesLinear(nn.Module):
