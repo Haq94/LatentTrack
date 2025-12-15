@@ -42,6 +42,8 @@ from models.baselines.vrnn import VRNN  # type: ignore
 from models.baselines.mlp import MLP
 from data.synthetic_e1 import SyntheticE1
 from utils.weights import WindowWeighter
+from utils.config_loader import parse_args_with_config
+
 
 # ---------------------------------------------------------
 # Helper: materialize full stream as tensors
@@ -780,7 +782,11 @@ def main():
     p.add_argument("--ttt_supervised", action="store_true",
                    help="Use supervised adaptation at test time (regression)")
 
-    args = p.parse_args()
+    # Use the equalized synthetic config by default when running with F5
+    args = parse_args_with_config(
+        p,
+        default_config="configs/e1_synthetic_config.json",
+    )
 
     torch.manual_seed(args.seed)
 

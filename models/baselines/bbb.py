@@ -61,21 +61,20 @@ class BayesLinear(nn.Module):
 
 
 class BBBMLP(nn.Module):
-    """
-    Simple 2-layer Bayesian MLP returning predictive Gaussian parameters and KL.
-    Output head returns (mu, logvar).
-    """
     def __init__(self, in_dim: int, hidden: int, out_dim: int):
         super().__init__()
         self.l1 = BayesLinear(in_dim, hidden)
-        self.l2 = BayesLinear(hidden, 2 * out_dim)
+        self.l2 = BayesLinear(hidden, hidden)
+        self.l3 = BayesLinear(hidden, 2 * out_dim)
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor):
         h, kl1 = self.l1(x)
         h = F.relu(h)
-        out, kl2 = self.l2(h)
+        h, kl2 = self.l2(h)
+        h = F.relu(h)
+        out, kl3 = self.l3(h)
         mu, logvar = torch.chunk(out, 2, dim=-1)
-        kl = kl1 + kl2
+        kl = kl1 + kl2 + kl3  # [B], same as before
         return mu, logvar, kl
 
     @torch.no_grad()

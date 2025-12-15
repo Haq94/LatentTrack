@@ -35,7 +35,6 @@ class TransitionHead(nn.Module):
         mu, log_sigma = torch.chunk(h, 2, dim=-1)
         return mu, log_sigma.clamp(-4, 3)
 
-
 def _extract_linear_shapes_from_predictor(predictor, y_dim):
     """
     Return ordered list of (in_features, out_features) for ALL Linear layers.
@@ -60,8 +59,8 @@ class LatentTrack(nn.Module):
       - hypernet maps z_t -> ALL predictor weights/biases (full MLP)
       - ELBO with MC over q(z_t | D_{1:t})
     """
-    def __init__(self, s_dim, x_dim, y_dim, z_dim=8, K=4,
-                 backbone=None, predictor=None, lt_head_only=False, structured=False, kl_mc=3):
+    def __init__(self, s_dim, x_dim, y_dim, z_dim=8, K=4, hyper_hidden_dim=32,
+                 backbone=None, predictor=None, lt_head_only=False, structured=False, kl_mc=1):
         super().__init__()
         self.z_dim, self.K, self.lt_head_only, self.structured = z_dim, K, lt_head_only, structured
         self.backbone = backbone
@@ -93,7 +92,7 @@ class LatentTrack(nn.Module):
             self.layer_shapes = _extract_linear_shapes_from_predictor(predictor, y_dim)
             self.out_params = sum(out_f * in_f + out_f for (in_f, out_f) in self.layer_shapes)
 
-        self.hyper = HyperNet(z_dim, self.out_params)
+        self.hyper = HyperNet(z_dim, self.out_params, hidden_dim=hyper_hidden_dim)
 
     # ---- dists ----
     def prior_dist(self, s_prev):

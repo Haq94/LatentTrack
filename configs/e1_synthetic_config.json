@@ -1,0 +1,59 @@
+{
+  "args": {
+    "x_dim": 1,
+    "hidden": 96,
+    "state_dim": 32,
+    "z_dim": 8,
+    "dropout_p": 0.1,
+    "dssm_embed_dim": 70,
+    "dssm_mlp_dim": 55,
+    "vrnn_latent_dim": 24,
+    "vrnn_hidden_dim": 128,
+    "lt_state_dim": 32,
+    "lt_feat_dim": 16,
+    "lt_z_dim": 8,
+    "lt_K": 1,
+    "lt_head_only": false,
+    "lt_structured": false,
+    "lt_kl_mc": 3,
+    "enc_dim": 16,
+    "lt_hyper_hidden_dim": 38,
+    "hidden_ens": 68,
+    "M_ens": 4,
+    "hidden_mcdo": 136,
+    "hidden_ttt": 96,
+    "ttt_steps": 1,
+    "ttt_lr": 0.001,
+    "save_json": "configs\\e1_synthetic_config.json"
+  },
+  "param_counts": {
+    "LT": {
+      "total_params": 21182,
+      "test_params": 20654
+    },
+    "DSSM": {
+      "total_params": 25763,
+      "test_params": 19202
+    },
+    "VRNN": {
+      "total_params": 26602,
+      "test_params": 20058
+    },
+    "BBB": {
+      "total_params": 19396,
+      "test_params": 19396
+    },
+    "DeepEns": {
+      "total_params": 19864,
+      "test_params": 19864
+    },
+    "MC-DO": {
+      "total_params": 19178,
+      "test_params": 19178
+    },
+    "TTT": {
+      "total_params": 289,
+      "test_params": 289
+    }
+  }
+}

@@ -1,3 +1,4 @@
+# training\train_latenttrack.py
 
 """
 A simple train script for LatentTrack supporting three online algorithms and both ELBO variants.
@@ -17,15 +18,23 @@ from torch.utils.data import DataLoader
 from models.latenttrack import LatentTrack
 from models.backbones.gru_summarizer import GRUSummarizer, Enc
 from data.synthetic_e1 import SyntheticE1
-from algorithms import LatentTrackTrainer, TrainerCfg
+from training.algorithms import LatentTrackTrainer, TrainerCfg
 from utils.timing import wrap_trainer_for_timing
+from utils.config_loader import parse_args_with_config
 
-def make_predictor_template(x_dim: int, y_dim: int):
+def make_predictor_template(x_dim: int, y_dim: int, hidden_dim: int = 64):
     return nn.Sequential(
-        nn.Linear(x_dim, 64), nn.ReLU(),
-        nn.Linear(64, 64), nn.ReLU(),
-        nn.Linear(64, 2 * y_dim),
+        nn.Linear(x_dim, hidden_dim), nn.ReLU(),
+        nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+        nn.Linear(hidden_dim, 2 * y_dim),
     )
+
+def epoch_seed(base_seed: int, ep: int) -> int:
+    """
+    Simple helper: return the RNG seed for epoch `ep`,
+    so epoch 1 uses base_seed, epoch 2 uses base_seed + 1, etc.
+    """
+    return int(base_seed + (ep - 1))
 
 
 def main():
@@ -48,7 +57,11 @@ def main():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--lr", type=float, default=2e-3)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    args = p.parse_args()
+    # Use the equalized synthetic config by default when running with F5
+    args = parse_args_with_config(
+        p,
+        default_config="configs/e1_synthetic_config.json",
+    )
 
     args.epochs = 2
     args.algo = "approx"
@@ -67,14 +80,13 @@ def main():
     ds = SyntheticE1(T=args.T, seed=args.seed)
     loader = DataLoader(ds, batch_size=1, num_workers=0)
 
-    # Encoder + Summarizer + Latent
-    x_dim, y_dim, s_dim, z_dim = 1, 1, 64, 8
-    enc_dim = 32
+    # Encoder + Summarizer + Latent + Predictor
+    x_dim, y_dim, s_dim, z_dim, enc_dim, hidden_dim = 1, 1, 64, 8, 32, 64
     enc = Enc(x_dim=x_dim, y_dim=y_dim, enc_dim=enc_dim).to(args.device)
     summ = GRUSummarizer(in_dim=enc_dim, hidden_dim=s_dim).to(args.device)
 
     # LatentTrack (LT-full using a small MLP template)
-    predictor_template = make_predictor_template(x_dim, y_dim)
+    predictor_template = make_predictor_template(x_dim=x_dim, y_dim=y_dim, hidden_dim=hidden_dim)
     lt = LatentTrack(
         s_dim=s_dim, x_dim=x_dim, y_dim=y_dim,
         z_dim=z_dim, K=args.K,
@@ -110,8 +122,10 @@ def main():
     algo = args.algo
     total_logs = None
     for ep in range(1, args.epochs + 1):
+        # Get seed for reproducibility
+        seed_ep = epoch_seed(args.seed, ep)
         # Recreate an iterator each epoch
-        stream_iter = iter(DataLoader(SyntheticE1(T=args.T, seed=args.seed + ep - 1), batch_size=1, num_workers=0))
+        stream_iter = iter(DataLoader(SyntheticE1(T=args.T, seed=seed_ep), batch_size=1, num_workers=0))
         if algo == "exact":
             logs = trainer.train_exact_window(stream_iter, steps=args.T)
         elif algo == "chunk":
