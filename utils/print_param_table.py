@@ -7,6 +7,7 @@ import torch.nn as nn
 
 from utils.param_counter import count_parameters, count_test_parameters
 from models.latenttrack import LatentTrack
+from models.predictor_template import predictor_template
 from models.baselines.dssm import DSSM
 from models.baselines.vrnn import VRNN
 from models.baselines.bbb import BBBMLP
@@ -15,7 +16,6 @@ from models.baselines.mc_dropout import MCDropoutNet
 from models.baselines.ttt import TTTWrapper
 from models.baselines.mlp import MLP
 from models.backbones.gru_summarizer import GRUSummarizer, Enc
-from training.train_latenttrack import make_predictor_template
 
 class LTStack(nn.Module):
     """
@@ -57,7 +57,7 @@ def build_models(args):
     )
 
     # Predictor template for LT-full (E1), end with 2*y_dim outputs
-    predictor = make_predictor_template(x_dim=x_dim, y_dim=y_dim, hidden_dim=args.lt_feat_dim)
+    predictor = predictor_template(x_dim=x_dim, y_dim=y_dim, hidden_dim=args.lt_feat_dim)
     # predictor = nn.Sequential(
     #     nn.Linear(x_dim, args.lt_feat_dim),
     #     nn.ReLU(),

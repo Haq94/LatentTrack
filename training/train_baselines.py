@@ -17,6 +17,9 @@ Models:
   - ttt            : Test-time training wrapper around an MLP (MSE)
 """
 
+import time
+from pathlib import Path
+
 import sys
 import os
 
@@ -43,12 +46,39 @@ from models.baselines.mlp import MLP
 from data.synthetic_e1 import SyntheticE1
 from utils.weights import WindowWeighter
 from utils.config_loader import parse_args_with_config
+from utils.checkpoint import save_single, save_ensemble
 
+# ---------------------------------------------------------
+# Helper: run dir
+# ---------------------------------------------------------
+
+def _default_run_dir(args) -> Path:
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    parts = [
+        str(getattr(args, "model", "model")),
+        f"seed{getattr(args, 'seed', 0)}",
+        f"T{getattr(args, 'T', 'na')}",
+    ]
+    if hasattr(args, "window"):
+        parts.append(f"W{args.window}")
+    if hasattr(args, "stride"):
+        parts.append(f"S{args.stride}")
+    run_name = getattr(args, "run_name", "")
+    if run_name:
+        parts.append(run_name)
+    parts.append(stamp)
+    return Path("runs") / "baselines" / "_".join(parts)
+
+# ---------------------------------------------------------
+# Helper: checkpoint path
+# ---------------------------------------------------------
+
+def _ckpt_path(args, run_dir: Path, tag: str) -> Path:
+    return run_dir / f"{getattr(args, 'model', 'model')}_{tag}.pt"
 
 # ---------------------------------------------------------
 # Helper: materialize full stream as tensors
 # ---------------------------------------------------------
-
 
 def materialize_stream(args, seed=None):
     """
@@ -172,8 +202,14 @@ def train_bbb(args):
             logs[k] /= max(1, n)
         print(f"[BBB][ep {ep}] ELBO {logs['elbo']:.4f} | NLL {logs['nll']:.4f} | KL {logs['kl']:.4f}")
 
-    eval_regression(model, device, args)
+    # ---- checkpoint ----
+    if getattr(args, "save", False):
+        run_dir = Path(args.save_dir) if getattr(args, "save_dir", "") else _default_run_dir(args)
+        ckpt = _ckpt_path(args, run_dir, tag="final")
+        save_single(ckpt, model, opt, args=args, metrics=logs, epoch=args.epochs)
+        print(f"[BBB] Saved checkpoint: {ckpt}")
 
+    eval_regression(model, device, args)
 
 
 def train_dssm(args):
@@ -285,6 +321,22 @@ def train_dssm(args):
             f"ELBO {logs['elbo']:.4f} | NLL {logs['nll']:.4f} | KL {logs['kl']:.4f}"
         )
 
+    # ---- checkpoint ----
+    if getattr(args, "save", False):
+        run_dir = Path(args.save_dir) if getattr(args, "save_dir", "") else _default_run_dir(args)
+        ckpt = _ckpt_path(args, run_dir, tag="final")
+        save_single(
+            ckpt,
+            model,
+            opt,
+            args=args,
+            metrics=logs,
+            epoch=args.epochs,
+            extra={"model": "dssm"},
+        )
+        print(f"[DSSM] Saved checkpoint: {ckpt}")
+
+
     # Filtering-style eval: predict-then-update with elbo_step (no grad)
     eval_regression_stateful(model, device, args)
 
@@ -390,6 +442,21 @@ def train_vrnn(args):
             f"ELBO {logs['elbo']:.4f} | NLL {logs['nll']:.4f} | KL {logs['kl']:.4f}"
         )
 
+    # ---- checkpoint ----
+    if getattr(args, "save", False):
+        run_dir = Path(args.save_dir) if getattr(args, "save_dir", "") else _default_run_dir(args)
+        ckpt = _ckpt_path(args, run_dir, tag="final")
+        save_single(
+            ckpt,
+            model,
+            opt,
+            args=args,
+            metrics=logs,      # whatever dict you aggregate across training
+            epoch=args.epochs,
+            extra={"model": "vrnn"},
+        )
+        print(f"[VRNN] Saved checkpoint: {ckpt}")
+
     eval_regression_stateful(model, device, args)
 
 
@@ -492,6 +559,13 @@ def train_deep_ensemble(args):
         logs["nll"] /= max(1, n)
         print(f"[DeepEns][ep {ep}] NLL {logs['nll']:.4f}")
 
+    # ---- checkpoint ----
+    if getattr(args, "save", False):
+        run_dir = Path(args.save_dir) if getattr(args, "save_dir", "") else _default_run_dir(args)
+        ckpt = _ckpt_path(args, run_dir, tag="final")
+        save_ensemble(ckpt, ens.members, opts, args=args, metrics=logs, epoch=args.epochs)
+        print(f"[DeepEns] Saved checkpoint: {ckpt}")
+
     eval_regression_ensemble(ens, device, args)
 
 
@@ -590,6 +664,25 @@ def train_mc_dropout(args):
             logs[k] /= max(1, n)
         print(f"[MC-Dropout][ep {ep}] NLL {logs['nll']:.4f}")
 
+    # ---- checkpoint ----
+    if getattr(args, "save", False):
+        run_dir = Path(args.save_dir) if getattr(args, "save_dir", "") else _default_run_dir(args)
+        ckpt = _ckpt_path(args, run_dir, tag="final")
+        save_single(
+            ckpt,
+            model,
+            opt,
+            args=args,
+            metrics=logs,
+            epoch=args.epochs,
+            extra={
+                "model": "mc_dropout",
+                "dropout_p": getattr(args, "dropout_p", None),
+                "mc_samples": getattr(args, "mc_samples", None),
+            },
+        )
+        print(f"[MC-Dropout] Saved checkpoint: {ckpt}")
+
     # Evaluation still uses MC sampling and reports performance via eval_regression_mcdo
     eval_regression_mcdo(model, device, args)
 
@@ -638,13 +731,13 @@ def train_ttt(args):
 def eval_regression(model, device, args):
     """Evaluation for BBB-style predictive models with model.predict(x, K)."""
     model.eval()
-    ds = SyntheticE1(T=1000, seed=1234)
+    ds = SyntheticE1(T=args.eval_T, seed=args.eval_seed)
     loader = DataLoader(ds, batch_size=1)
     mse = 0.0
     n = 0
     for x, y, t in loader:
         x, y = x.to(device), y.to(device)
-        mean, _ = model.predict(x, K=args.K)
+        mean, _ = model.predict(x, K=args.eval_K)
         mse += F.mse_loss(mean, y).item()
         n += 1
     print(f"[test][BBB] MSE {mse / max(1, n):.4f}")
@@ -654,7 +747,7 @@ def eval_regression(model, device, args):
 def eval_regression_stateful(model, device, args):
     """Evaluation for stateful models (VRNN, DSSM) with hidden state."""
     model.eval()
-    ds = SyntheticE1(T=1000, seed=1234)
+    ds = SyntheticE1(T=args.eval_T, seed=args.eval_seed)
     loader = DataLoader(ds, batch_size=1)
     h = model.init_state(1, device=device)
     mse = 0.0
@@ -662,7 +755,7 @@ def eval_regression_stateful(model, device, args):
     for x, y, t in loader:
         x, y = x.to(device), y.to(device)
         # Prior-only predictive
-        mean, _ = model.predict(h, x, K=args.K)
+        mean, _ = model.predict(h, x, K=args.eval_K)
         mse += F.mse_loss(mean, y).item()
         # Roll state with a training-like step (filtering-style) without grad
         elbo, stats, h = model.elbo_step(h, x, y, beta=args.beta)
@@ -678,7 +771,7 @@ def eval_regression_ensemble(ens, device, args):
     We average the ensemble members' means and report MSE of that mean.
     """
     ens.eval()
-    ds = SyntheticE1(T=1000, seed=1234)
+    ds = SyntheticE1(T=args.eval_T, seed=args.eval_seed)
     loader = DataLoader(ds, batch_size=1)
     mse = 0.0
     n = 0
@@ -704,13 +797,13 @@ def eval_regression_ensemble(ens, device, args):
 @torch.no_grad()
 def eval_regression_mcdo(model, device, args):
     model.eval()
-    ds = SyntheticE1(T=1000, seed=1234)
+    ds = SyntheticE1(T=args.eval_T, seed=args.eval_seed)
     loader = DataLoader(ds, batch_size=1)
     mse = 0.0
     n = 0
     for x, y, t in loader:
         x, y = x.to(device), y.to(device)
-        mean, var = model.predict(x, K=args.K)
+        mean, var = model.predict(x, K=args.eval_K)
         mse += F.mse_loss(mean, y).item()
         n += 1
     print(f"[test][MC-Dropout] MSE {mse / max(1, n):.4f}")
@@ -719,7 +812,7 @@ def eval_regression_mcdo(model, device, args):
 @torch.no_grad()
 def eval_regression_ttt(model, device, args):
     model.eval()
-    ds = SyntheticE1(T=1000, seed=1234)
+    ds = SyntheticE1(T=args.eval_T, seed=args.eval_seed)
     loader = DataLoader(ds, batch_size=1)
     mse = 0.0
     n = 0
@@ -736,60 +829,107 @@ def eval_regression_ttt(model, device, args):
     print(f"[test][TTT] MSE {mse / max(1, n):.4f}")
 
 
-# ---------------------------------------------------------
-# Main
-# ---------------------------------------------------------
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description="Train baselines on E1 (config-first).")
 
+    # Optional lightweight overrides (nice for quick CLI/F5 tweaks)
+    p.add_argument("--device", type=str, default=None)
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--epochs", type=int, default=None)
+    p.add_argument("--T", type=int, default=None)
+    p.add_argument("--lr", type=float, default=None)
 
-def main():
-    p = argparse.ArgumentParser(description="Train baselines on E1 with exact windows.")
-    p.add_argument("--model", type=str,
-                   choices=["bbb", "dssm", "vrnn", "deep_ensemble", "mc_dropout", "ttt"], default="dssm")
-    p.add_argument("--epochs", type=int, default=1)
-    p.add_argument("--T", type=int, default=12000)
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--device", type=str,
-                   default="cuda" if torch.cuda.is_available() else "cpu")
-    p.add_argument("--lr", type=float, default=2e-3)
-    p.add_argument("--grad_clip", type=float, default=1.0)
-    p.add_argument("--beta", type=float, default=1.0,
-                   help="KL weight (for ELBO baselines)")
-    p.add_argument("--K", type=int, default=20,
-                   help="Predictive MC samples for Bayesian/stateful models")
-
-    p.add_argument("--hidden", type=int, default=128,
-                   help="Hidden size for MLP baselines")
-    p.add_argument("--dropout_p", type=float, default=0.1,
-                   help="Dropout prob for MLP/mc_dropout")
-    p.add_argument("--M", type=int, default=5,
-                   help="Ensemble size for deep ensemble")
-    p.add_argument("--state_dim", type=int, default=128,
-                   help="Deterministic state size for DSSM/VRNN")
-    p.add_argument("--z_dim", type=int, default=16,
-                   help="Latent z dim for DSSM/VRNN")
-
-    # Windowed trainer hyperparameters
-    p.add_argument("--window", type=int, default=256,
-                   help="Exact window length W for TBPTT/mini-batches")
-    p.add_argument("--stride", type=int, default=32,
-                   help="Stride S between window starts")
-
-    # TTT
-    p.add_argument("--ttt_steps", type=int, default=1,
-                   help="Inner-loop steps for TTT at test time")
-    p.add_argument("--ttt_lr", type=float, default=1e-3,
-                   help="Inner-loop lr for TTT")
-    p.add_argument("--ttt_supervised", action="store_true",
-                   help="Use supervised adaptation at test time (regression)")
-
-    # Use the equalized synthetic config by default when running with F5
-    args = parse_args_with_config(
-        p,
-        default_config="configs/e1_synthetic_config.json",
+    # Allow overriding which baseline to run (otherwise taken from config's model_name)
+    p.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        choices=["bbb", "dssm", "vrnn", "deep_ensemble", "mc_dropout", "ttt"],
     )
 
-    torch.manual_seed(args.seed)
+    # Saving overrides
+    p.add_argument("--save", action="store_true")
+    p.add_argument("--save_dir", type=str, default="")
+    p.add_argument("--run_name", type=str, default="")
 
+    # Parse args + merge JSON config
+    # NOTE: parse_args_with_config injects --config automatically.
+    args = parse_args_with_config(p, default_config="configs/e1_synthetic/BBB.json")
+
+    # ---------------- normalize / bridge keys ----------------
+
+    # Device default
+    if getattr(args, "device", None) is None:
+        args.device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    # Resolve which baseline to run:
+    # - CLI --model wins
+    # - else use config's model_name (from per-run configs)
+    if getattr(args, "model", None) is None:
+        mn = getattr(args, "model_name", None)
+        if mn is None:
+            raise ValueError("Missing --model and config field 'model_name'.")
+        lut = {
+            "BBB": "bbb",
+            "DSSM": "dssm",
+            "VRNN": "vrnn",
+            "DeepEns": "deep_ensemble",
+            "MC-DO": "mc_dropout",
+            "TTT": "ttt",
+        }
+        if mn not in lut:
+            raise ValueError(f"Unknown model_name '{mn}' in config.")
+        args.model = lut[mn]
+
+    # Eval defaults
+    if getattr(args, "eval_K", None) is None:
+        args.eval_K = int(getattr(args, "K"))
+    args.window = int(getattr(args, "window"))
+    args.stride = int(getattr(args, "stride"))
+
+    # ---- Model hyperparam bridging from gen_config naming -> trainer naming ----
+
+    # Deep ensemble: M_ens / hidden_ens -> M / hidden
+    if getattr(args, "M", None) is None and getattr(args, "M_ens", None) is not None:
+        args.M = int(args.M_ens)
+    if getattr(args, "hidden", None) is None and getattr(args, "hidden_ens", None) is not None:
+        args.hidden = int(args.hidden_ens)
+
+    # MC Dropout: hidden_mcdo -> hidden
+    if getattr(args, "hidden", None) is None and getattr(args, "hidden_mcdo", None) is not None:
+        args.hidden = int(args.hidden_mcdo)
+
+    # TTT: hidden_ttt -> hidden
+    if getattr(args, "hidden", None) is None and getattr(args, "hidden_ttt", None) is not None:
+        args.hidden = int(args.hidden_ttt)
+
+    # VRNN aliases (if present in config)
+    if getattr(args, "z_dim", None) is None and getattr(args, "vrnn_latent_dim", None) is not None:
+        args.z_dim = int(args.vrnn_latent_dim)
+    if getattr(args, "state_dim", None) is None and getattr(args, "vrnn_hidden_dim", None) is not None:
+        args.state_dim = int(args.vrnn_hidden_dim)
+
+    # DSSM aliases (if present in config)
+    if getattr(args, "embed_dim", None) is None and getattr(args, "dssm_embed_dim", None) is not None:
+        args.embed_dim = int(args.dssm_embed_dim)
+    if getattr(args, "mlp_dim", None) is None and getattr(args, "dssm_mlp_dim", None) is not None:
+        args.mlp_dim = int(args.dssm_mlp_dim)
+
+    # Seed
+    if getattr(args, "seed", None) is not None:
+        torch.manual_seed(int(args.seed))
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(int(args.seed))
+
+    # Quick run summary (super helpful when debugging)
+    print(f"[cfg] {getattr(args, 'config', '')}")
+    print(
+        f"[run] model={args.model} seed={args.seed} device={args.device} "
+        f"T={args.T} epochs={args.epochs} window={args.window} stride={args.stride} "
+        f"K={args.K} eval_K={args.eval_K} save={getattr(args,'save',False)}"
+    )
+
+    # ---------------- dispatch ----------------
     if args.model == "bbb":
         train_bbb(args)
     elif args.model == "dssm":
@@ -804,7 +944,3 @@ def main():
         train_ttt(args)
     else:
         raise ValueError(f"Unknown model {args.model}")
-
-
-if __name__ == "__main__":
-    main()

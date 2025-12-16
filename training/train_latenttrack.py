@@ -17,17 +17,34 @@ from torch.utils.data import DataLoader
 
 from models.latenttrack import LatentTrack
 from models.backbones.gru_summarizer import GRUSummarizer, Enc
+from models.predictor_template import predictor_template
 from data.synthetic_e1 import SyntheticE1
 from training.algorithms import LatentTrackTrainer, TrainerCfg
 from utils.timing import wrap_trainer_for_timing
 from utils.config_loader import parse_args_with_config
+from utils.checkpoint import save_lt_bundle
 
-def make_predictor_template(x_dim: int, y_dim: int, hidden_dim: int = 64):
-    return nn.Sequential(
-        nn.Linear(x_dim, hidden_dim), nn.ReLU(),
-        nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
-        nn.Linear(hidden_dim, 2 * y_dim),
-    )
+
+def _default_run_dir(args) -> Path:
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    parts = [
+        "latenttrack",
+        str(getattr(args, "algo", "algo")),
+        f"seed{getattr(args, 'seed', 0)}",
+        f"T{getattr(args, 'T', 'na')}",
+        f"W{getattr(args, 'W', 'na')}",
+        f"S{getattr(args, 'S', 'na')}",
+        "structured" if getattr(args, "structured", False) else "unstructured",
+    ]
+    run_name = getattr(args, "run_name", "")
+    if run_name:
+        parts.append(run_name)
+    parts.append(stamp)
+    return Path("runs") / "latenttrack" / "_".join(parts)
+
+
+def _ckpt_path(args, run_dir: Path, tag: str) -> Path:
+    return run_dir / f"latenttrack_{getattr(args, 'algo', 'algo')}_{tag}.pt"
 
 def epoch_seed(base_seed: int, ep: int) -> int:
     """
@@ -36,123 +53,218 @@ def epoch_seed(base_seed: int, ep: int) -> int:
     """
     return int(base_seed + (ep - 1))
 
+@torch.no_grad()
+def eval_latenttrack(lt, enc, summ, device, args):
+    """
+    Mirrors eval_regression* in train_baselines.py but for LT stack.
+    Evaluates on a fresh SyntheticE1 stream using causal summary updates.
+    """
+    lt.eval()
+    enc.eval()
+    summ.eval()
 
-def main():
-    p = argparse.ArgumentParser(description="Train LatentTrack with online algorithms (Exact, Chunk, Approx).")
-    p.add_argument("--algo", type=str, default="exact", choices=["exact", "chunk", "approx"],
-                   help="Training algorithm: exact (Alg.1), chunk (Alg.3), approx (Alg.4).")
-    p.add_argument("--structured", action="store_true", help="Use Structured ELBO (expected transition KL).")
-    p.add_argument("--kl_mc", type=int, default=3, help="Number of samples used in structured ELBO.")
-    p.add_argument("--W", type=int, default=256, help="Window length.")
-    p.add_argument("--S", type=int, default=1, help="Stride for updates/micro-steps.")
-    p.add_argument("--weighting", type=str, default="fixed_recency", choices=["fixed_recency", "surprise"])
-    p.add_argument("--recency_lambda", type=float, default=1.0, help="Lambda for fixed recency weights.")
-    p.add_argument("--surprise_alpha", type=float, default=1.0, help="Alpha for surprise-aware weights.")
-    p.add_argument("--ema_alpha", type=float, default=0.05, help="EMA smoothing for surprise-aware weights.")
-    p.add_argument("--beta", type=float, default=1.0, help="KL weight beta.")
-    p.add_argument("--K", type=int, default=4, help="Mixture samples (also set in model init).")
-    p.add_argument("--grad_clip", type=float, default=1.0, help="Gradient clipping norm.")
-    p.add_argument("--epochs", type=int, default=1, help="Number of epochs over the stream (restarts the stream).")
-    p.add_argument("--T", type=int, default=12000, help="Stream length (E1).")
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--lr", type=float, default=2e-3)
-    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    # Use the equalized synthetic config by default when running with F5
-    args = parse_args_with_config(
-        p,
-        default_config="configs/e1_synthetic_config.json",
-    )
-
-    args.epochs = 2
-    args.algo = "approx"
-    args.W = 4
-    args.S = 2
-    args.structured = False
-    args.kl_mc = 3
-    args.weighting = "surprise"
-    args.recency_lambda = 0.5
-    args.surprise_alpha = 0.7
-    args.ema_alpha = 0.05
-
-    torch.manual_seed(args.seed)
-
-    # Data (batch_size=1 to keep causal state semantics clean)
-    ds = SyntheticE1(T=args.T, seed=args.seed)
+    ds = SyntheticE1(T=args.eval_T, seed=args.eval_seed)
     loader = DataLoader(ds, batch_size=1, num_workers=0)
 
-    # Encoder + Summarizer + Latent + Predictor
-    x_dim, y_dim, s_dim, z_dim, enc_dim, hidden_dim = 1, 1, 64, 8, 32, 64
-    enc = Enc(x_dim=x_dim, y_dim=y_dim, enc_dim=enc_dim).to(args.device)
-    summ = GRUSummarizer(in_dim=enc_dim, hidden_dim=s_dim).to(args.device)
+    # init summary state once
+    s_prev = summ.init_state(batch_size=1, device=device)
 
-    # LatentTrack (LT-full using a small MLP template)
-    predictor_template = make_predictor_template(x_dim=x_dim, y_dim=y_dim, hidden_dim=hidden_dim)
+    mse = 0.0
+    n = 0
+    for x, y, t in loader:
+        x, y = x.to(device), y.to(device)
+
+        mean, _var = lt.predict_mixture(s_prev, x, K=args.eval_K)
+        mse += F.mse_loss(mean, y).item()
+
+        e_t = enc(x, y)
+        s_prev = summ(s_prev, e_t).detach()
+        n += 1
+
+    mse = mse / max(1, n)
+    print(f"[test][LT] MSE {mse:.4f}")
+    return mse
+
+
+def train_latenttrack(args):
+    """
+    Mirrors train_* functions in train_baselines.py:
+      - build model + optimizer
+      - train
+      - optional checkpoint
+      - eval
+    """
+    device = args.device
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
+    # --- dims (keep your current defaults, allow overrides if present) ---
+    x_dim, y_dim = args.x_dim, 1
+    s_dim = getattr(args, "lt_state_dim", 64)
+    z_dim = getattr(args, "lt_z_dim", getattr(args, "z_dim", 8))
+    enc_dim = getattr(args, "enc_dim", 32)
+    hidden_dim = getattr(args, "lt_hidden_dim", 64)
+
+    enc = Enc(x_dim=x_dim, y_dim=y_dim, enc_dim=enc_dim).to(device)
+    summ = GRUSummarizer(in_dim=enc_dim, hidden_dim=s_dim).to(device)
+
+    predictor = predictor_template(x_dim=x_dim, y_dim=y_dim, hidden_dim=hidden_dim)
     lt = LatentTrack(
         s_dim=s_dim, x_dim=x_dim, y_dim=y_dim,
         z_dim=z_dim, K=args.K,
-        predictor=predictor_template,
+        predictor=predictor,
         structured=args.structured,
-        kl_mc=args.kl_mc
-    ).to(args.device)
+        kl_mc=args.kl_mc,
+    ).to(device)
 
     opt = torch.optim.Adam(
         list(enc.parameters()) + list(summ.parameters()) + list(lt.parameters()),
-        lr=args.lr
+        lr=args.lr,
     )
 
     cfg = TrainerCfg(
         epochs=args.epochs,
-        W=args.W, S=args.S,
+        W=args.W,
+        S=args.S,
         weighting=args.weighting,
         recency_lambda=args.recency_lambda,
         surprise_alpha=args.surprise_alpha,
         ema_alpha=args.ema_alpha,
         structured_kl=args.structured,
-        kl_mc = args.kl_mc,
+        kl_mc=args.kl_mc,
         beta=args.beta,
         K=args.K,
-        grad_clip=args.grad_clip
+        grad_clip=args.grad_clip,
     )
 
-    trainer = LatentTrackTrainer(lt, enc, summ, opt, cfg, args.device)
-
+    trainer = LatentTrackTrainer(lt, enc, summ, opt, cfg, device)
     wrap_trainer_for_timing(trainer, steps_default=args.T)
 
-    # Choose algorithm
-    algo = args.algo
     total_logs = None
+
+    # --- training ---
     for ep in range(1, args.epochs + 1):
-        # Get seed for reproducibility
         seed_ep = epoch_seed(args.seed, ep)
-        # Recreate an iterator each epoch
         stream_iter = iter(DataLoader(SyntheticE1(T=args.T, seed=seed_ep), batch_size=1, num_workers=0))
-        if algo == "exact":
+
+        if args.algo == "exact":
             logs = trainer.train_exact_window(stream_iter, steps=args.T)
-        elif algo == "chunk":
+        elif args.algo == "chunk":
             logs = trainer.train_chunk_stride(stream_iter, steps=args.T)
-        elif algo == "approx":
+        elif args.algo == "approx":
             logs = trainer.train_approx_stride(stream_iter, steps=args.T)
         else:
-            raise ValueError(f"Unknown algo {algo}")
+            raise ValueError(f"Unknown algo: {args.algo}")
 
-        print(f"[epoch {ep}] ELBO {logs['elbo']:.4f} | NLL {logs['nll']:.4f} | KL {logs['kl']:.4f} | sec {logs['train_sec']:.1f}")
-        total_logs = logs if total_logs is None else total_logs
+        print(
+            f"[LT][ep {ep}] ELBO {logs['elbo']:.4f} | NLL {logs['nll']:.4f} | "
+            f"KL {logs['kl']:.4f} | sec {logs['train_sec']:.1f}"
+        )
+        total_logs = logs
 
-    # Quick predictive sanity on a fresh stream
-    lt.eval(); enc.eval(); summ.eval()
-    test_loader = DataLoader(SyntheticE1(T=1000, seed=123), batch_size=1, num_workers=0)
-    s_prev = None
-    mse_sum = 0.0; n = 0
-    with torch.no_grad():
-        for x, y, t in test_loader:
-            x, y = x.to(args.device), y.to(args.device)
-            if s_prev is None:
-                s_prev = summ.init_state(1, device=args.device)
-            mean, var = lt.predict_mixture(s_prev, x)
-            mse_sum += F.mse_loss(mean, y).item()
-            s_prev = summ(s_prev, enc(x, y))
-            n += 1
-    print(f"[test] MSE: {mse_sum / max(1,n):.4f}")
+    # --- checkpoint (mirrors baselines) ---
+    if getattr(args, "save", False):
+        run_dir = Path(args.save_dir) if getattr(args, "save_dir", "") else _default_run_dir(args)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        ckpt = _ckpt_path(args, run_dir, tag="final")
+        save_lt_bundle(
+            ckpt,
+            lt=lt,
+            enc=enc,
+            summ=summ,
+            optimizer=opt,
+            args=args,
+            cfg=cfg,
+            metrics=total_logs,
+            epoch=args.epochs,
+            extra={"algo": args.algo, "structured": args.structured, "kl_mc": args.kl_mc},
+        )
+        print(f"[LT] Saved checkpoint: {ckpt}")
+
+    # --- eval (mirrors baselines) ---
+    return eval_latenttrack(lt, enc, summ, device, args)
+
 
 if __name__ == "__main__":
-    main()
+    p = argparse.ArgumentParser(
+        description="Train/eval LatentTrack (config-first)."
+    )
+
+    # Optional lightweight overrides (nice for quick CLI/F5 tweaks)
+    p.add_argument("--device", type=str, default=None)
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--epochs", type=int, default=None)
+    p.add_argument("--T", type=int, default=None)
+    p.add_argument("--lr", type=float, default=None)
+
+    # Allow overriding LT algorithm quickly
+    p.add_argument("--algo", type=str, default=None, choices=["exact", "chunk", "approx"])
+
+    # Saving overrides
+    p.add_argument("--save", action="store_true")
+    p.add_argument("--save_dir", type=str, default="")
+    p.add_argument("--run_name", type=str, default="")
+
+    # Parse args + merge JSON config
+    # NOTE: parse_args_with_config injects --config automatically.
+    args = parse_args_with_config(p, default_config="configs/e1_synthetic/LT_exact.json")
+
+    # ---------------- normalize / bridge keys ----------------
+
+    # Device default
+    if getattr(args, "device", None) is None:
+        args.device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    # Window/stride aliases: LT trainer expects W/S; configs usually provide window/stride
+    if getattr(args, "W", None) is None:
+        args.W = int(getattr(args, "window"))
+    if getattr(args, "S", None) is None:
+        args.S = int(getattr(args, "stride"))
+    args.window = int(args.W)
+    args.stride = int(args.S)
+
+    # Algo: CLI wins; else config's train.algo should have been flattened into args.algo
+    if getattr(args, "algo", None) is None:
+        args.algo = "exact"
+
+    # Eval defaults
+    if getattr(args, "eval_K", None) is None:
+        # Prefer K if present; else fall back to lt_K
+        if getattr(args, "K", None) is not None:
+            args.eval_K = int(args.K)
+        elif getattr(args, "lt_K", None) is not None:
+            args.eval_K = int(args.lt_K)
+
+    # ---- LatentTrack naming bridges from gen_config ----
+    # K: your gen_config uses lt_K for LT mixture components
+    if getattr(args, "K", None) is None and getattr(args, "lt_K", None) is not None:
+        args.K = int(args.lt_K)
+
+    # structured / kl_mc: your gen_config uses lt_structured / lt_kl_mc
+    if getattr(args, "structured", None) is None and getattr(args, "lt_structured", None) is not None:
+        args.structured = bool(args.lt_structured)
+    if getattr(args, "kl_mc", None) is None and getattr(args, "lt_kl_mc", None) is not None:
+        args.kl_mc = int(args.lt_kl_mc)
+
+    # dims: train_latenttrack expects lt_state_dim, lt_z_dim, enc_dim, lt_hidden_dim
+    # your gen_config uses lt_hyper_hidden_dim (use that as lt_hidden_dim)
+    if getattr(args, "lt_hidden_dim", None) is None and getattr(args, "lt_hyper_hidden_dim", None) is not None:
+        args.lt_hidden_dim = int(args.lt_hyper_hidden_dim)
+
+    # Seed
+    if getattr(args, "seed", None) is not None:
+        torch.manual_seed(int(args.seed))
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(int(args.seed))
+
+    # Quick run summary (super helpful when debugging)
+    print(f"[cfg] {getattr(args, 'config', '')}")
+    print(
+        f"[run] algo={args.algo} seed={args.seed} device={args.device} "
+        f"T={args.T} epochs={args.epochs} W={args.W} S={args.S} "
+        f"K={args.K} eval_K={args.eval_K} structured={getattr(args,'structured',False)} "
+        f"kl_mc={getattr(args,'kl_mc',None)} save={getattr(args,'save',False)}"
+    )
+
+    train_latenttrack(args)
