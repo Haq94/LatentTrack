@@ -1,0 +1,13 @@
+{
+  "model_name": "LT",
+  "algo": "exact",
+  "structured": true,
+  "enc_dim": 16,
+  "lt_state_dim": 32,
+  "lt_feat_dim": 16,
+  "lt_z_dim": 8,
+  "lt_K": 1,
+  "lt_head_only": false,
+  "lt_hyper_hidden_dim": 38,
+  "lt_kl_mc": 3
+}

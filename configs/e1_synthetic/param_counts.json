@@ -1,0 +1,62 @@
+{
+  "meta": {
+    "generated_by": "utils/gen_config.py",
+    "generated_at": "2025-12-17 20:58:25"
+  },
+  "param_counts": {
+    "BBB": {
+      "model_name": "BBB",
+      "total_params": 19396,
+      "test_params": 19396,
+      "exclude_substrings": []
+    },
+    "DeepEns": {
+      "model_name": "DeepEns",
+      "total_params": 19864,
+      "test_params": 19864,
+      "exclude_substrings": []
+    },
+    "DSSM": {
+      "model_name": "DSSM",
+      "total_params": 25763,
+      "test_params": 19202,
+      "exclude_substrings": [
+        "post_net"
+      ]
+    },
+    "LT_structured": {
+      "model_name": "LT",
+      "total_params": 21310,
+      "test_params": 20782,
+      "exclude_substrings": [
+        "posterior"
+      ]
+    },
+    "LT_unstructured": {
+      "model_name": "LT",
+      "total_params": 21182,
+      "test_params": 20654,
+      "exclude_substrings": [
+        "posterior"
+      ]
+    },
+    "MC-DO": {
+      "model_name": "MC-DO",
+      "total_params": 19178,
+      "test_params": 19178,
+      "exclude_substrings": []
+    },
+    "TTT": {
+      "model_name": "TTT",
+      "total_params": 289,
+      "test_params": 289,
+      "exclude_substrings": []
+    },
+    "VRNN": {
+      "model_name": "VRNN",
+      "total_params": 26602,
+      "test_params": 26602,
+      "exclude_substrings": []
+    }
+  }
+}

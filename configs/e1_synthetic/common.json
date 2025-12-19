@@ -1,0 +1,29 @@
+{
+  "experiment": "e1_synthetic",
+  "data": {
+    "name": "SyntheticE1",
+    "N_t": 16,
+    "x_dim": 1,
+    "y_dim": 1
+  },
+  "train": {
+    "T": 12000,
+    "epochs": 1,
+    "window": 256,
+    "stride": 32,
+    "seed": 0,
+    "lr": 0.002,
+    "beta": 1.0,
+    "grad_clip": 1.0,
+    "weighting": "fixed_recency",
+    "recency_lambda": 1.0,
+    "surprise_alpha": 1.0,
+    "ema_alpha": 0.9,
+    "K_train": 1
+  },
+  "eval": {
+    "T_eval": 1000,
+    "seed_eval": 1234,
+    "K_eval": 20
+  }
+}

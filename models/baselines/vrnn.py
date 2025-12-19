@@ -129,3 +129,24 @@ class VRNN(nn.Module):
         logvar_y_arr = torch.stack(logvar_y_arr, dim=0)
         return mu_y_arr, logvar_y_arr
         # return ys.mean(0), ys.var(0, unbiased=False)
+
+    @torch.no_grad()
+    def update_state(
+        self,
+        h_prev: torch.Tensor,
+        x_t: torch.Tensor,
+        y_t: torch.Tensor,
+        K: int = 1,
+    ) -> torch.Tensor:
+        # filtering update: z_t inferred from (h_{t-1}, x_t, y_t)
+        enc_stats = self.enc(torch.cat([h_prev, x_t, y_t], dim=-1))
+        mu_q, logvar_q = torch.chunk(enc_stats, 2, dim=-1)
+        std_q = torch.exp(0.5 * logvar_q)
+
+        h_acc = 0.0
+        for _ in range(K):
+            z_t = mu_q + std_q * torch.randn_like(std_q)
+            gru_in = torch.cat([self.phi_x(x_t), self.phi_z(z_t)], dim=-1)
+            h_acc = h_acc + self.gru(gru_in, h_prev)
+
+        return h_acc / float(K)

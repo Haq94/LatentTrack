@@ -151,3 +151,11 @@ class DSSM(nn.Module):
         logvar_y = torch.stack(logvar_y_arr, dim=0)
         return mu_y_arr, logvar_y_arr
         # return ys.mean(0), ys.var(0, unbiased=False)
+
+    @torch.no_grad()
+    def update_state(self, h_prev: torch.Tensor, x_t: torch.Tensor, y_t: torch.Tensor) -> torch.Tensor:
+        # deterministic filtering update (does NOT require posterior net)
+        e_t = self.phi_e(torch.cat([x_t, y_t], dim=-1))
+        h_t = self.gru(e_t, h_prev)
+        return h_t
+

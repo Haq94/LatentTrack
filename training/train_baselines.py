@@ -757,9 +757,13 @@ def eval_regression_stateful(model, device, args):
         # Prior-only predictive
         mean, _ = model.predict(h, x, K=args.eval_K)
         mse += F.mse_loss(mean, y).item()
-        # Roll state with a training-like step (filtering-style) without grad
-        elbo, stats, h = model.elbo_step(h, x, y, beta=args.beta)
-        h = h.detach()
+        # filtering update (no training-objective computations)
+        if hasattr(model, "update_state"):
+            # VRNN may want K=1 or K=args.eval_K; K=1 is a good default for "state update"
+            h = model.update_state(h, x, y, K=1) if "K" in model.update_state.__code__.co_varnames else model.update_state(h, x, y)
+            h = h.detach()
+        else:
+            raise RuntimeError("Stateful model missing update_state().")
         n += 1
     print(f"[test][stateful] MSE {mse / max(1, n):.4f}")
 
