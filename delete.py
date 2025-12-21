@@ -21,7 +21,7 @@ COMMON = dict(
     surprise_alpha=0.8,
     ema_alpha=0.9,
     beta=1.0,
-    save_path=None,
+    save_path="results",
     K=5,
     N_t=9,
 )
@@ -34,7 +34,7 @@ def run(model: str, **kw):
 
 if __name__ == "__main__":
     # Pick one:
-    model = "mc_dropout"  # "deep_ensemble" | "mc_dropout" | "dssm" | "vrnn" | "lt_unstruct" | "lt_struct"
+    model = "deep_ensemble"  # "deep_ensemble" | "mc_dropout" | "dssm" | "vrnn" | "lt_unstruct" | "lt_struct"
 
     if model == "bbb":
         run("bbb", hidden=64)

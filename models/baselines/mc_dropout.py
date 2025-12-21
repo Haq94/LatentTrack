@@ -33,7 +33,20 @@ class MCDropoutNet(nn.Module):
                 m.p = p
 
     def _forward_single(self, x: torch.Tensor) -> torch.Tensor:
-        return self.base(x).squeeze()
+        # Accept (B,N,D) or (B,D); return (Bflat, 2*D_y)
+        if x.ndim == 3:
+            B, N, Dx = x.shape
+            x2d = x.reshape(B * N, Dx)
+        elif x.ndim == 2:
+            x2d = x
+        else:
+            raise ValueError(f"x must be (B,D) or (B,N,D), got {x.shape}")
+
+        out = self.base(x2d)  # (Bflat, 2*D_y)
+        assert out.ndim == 2, f"base(x2d) must return (Bflat,2*D_y), got {out.shape}"
+        assert out.shape[0] == x2d.shape[0], f"row mismatch: out {out.shape} vs x2d {x2d.shape}"
+        assert out.shape[1] % 2 == 0, f"last dim must be 2*D_y, got {out.shape}"
+        return out
 
     def forward(self, x: torch.Tensor, K: int) -> tuple[torch.Tensor, torch.Tensor]:
         """
@@ -53,61 +66,42 @@ class MCDropoutNet(nn.Module):
         preds = [self._forward_single(x) for _ in range(K)]             # list of (Bflat, 2*D_y)
         out = torch.stack(preds, dim=0)                                 # (K, Bflat, 2*D_y)
 
-        D2 = out.size(-1)
-        if D2 % 2 != 0:
+        D = out.size(-1)
+        if D % 2 != 0:
             raise ValueError(f"Expected last dim = 2*D_y, got {tuple(out.shape)}")
-        D_y = D2 // 2
+        D_y = D // 2
 
         mu_samps = out[:,:,:D_y]                                       # (K, Bflat, D_y)
         logvar_samps = out[:,:,D_y:]                                   # (K, Bflat, D_y)
         return mu_samps, logvar_samps
 
     @torch.no_grad()
-    def _predict_single(self, x: torch.Tensor, K: int = 10) -> torch.Tensor:
-        # keep dropout active during sampling
-        self.base.train()
-        return self.base(x).squeeze()                                   # (Bflat, D_y)
+    def _predict_single(self, x: torch.Tensor) -> torch.Tensor:
+        # Accept (B,N,D) or (B,D); return (Bflat, 2*D_y)
+        if x.ndim == 3:
+            B, N, Dx = x.shape
+            x2d = x.reshape(B * N, Dx)
+        elif x.ndim == 2:
+            x2d = x
+        else:
+            raise ValueError(f"x must be (B,D) or (B,N,D), got {x.shape}")
+
+        out = self.base(x2d)
+        assert out.ndim == 2 and out.shape[0] == x2d.shape[0]
+        assert out.shape[1] % 2 == 0
+        return out
 
     @torch.no_grad()
     def predict(self, x: torch.Tensor, K: int = 30) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Treat the K stochastic forward passes as a uniform mixture of Gaussians:
-            p(y|x) ≈ 1/K Σ_k N(y; mu_k, var_k)
+        was_training = self.base.training
+        try:
+            self.base.train()  # keep dropout active
+            preds = [self._predict_single(x) for _ in range(int(K))]
+        finally:
+            self.base.train(was_training)  # restore
 
-        mean = E_k[mu_k]
-        var  = E_k[var_k] + Var_k(mu_k)
-        """
-        preds = [self._predict_single(x) for _ in range(K)]             # list of (Bflat, 2*D_y)
-        out = torch.stack(preds, dim=0)                                 # (K, Bflat, 2*D_y)
-        D = out.shape[-1]
-        if D % 2 != 0:
-            raise ValueError(f"Expected last dim = 2*y_dim (mu, logvar). Got {out.shape}")
+        out = torch.stack(preds, dim=0)  # (K, Bflat, 2*D_y)
+        D_y = out.shape[-1] // 2
+        return out[:, :, :D_y], out[:, :, D_y:]
 
-        D_y = D // 2
-        mu = out[:, :, :D_y]           # (K, B, y_dim)
-        logvar = out[:, :, D_y:]       # (K, B, y_dim)
-
-        return mu, logvar
-
-    # def nll_loss(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    #     """
-    #     Train the base network with Gaussian NLL on a single (dropout-enabled) forward pass.
-
-    #     If y has shape (B,) it will be reshaped to (B,1).
-    #     """
-    #     if y.dim() == 1:
-    #         y = y.unsqueeze(-1)
-
-    #     out = self.base(x)  # (B, 2*y_dim)
-    #     D = out.size(-1)
-    #     if D % 2 != 0:
-    #         raise ValueError(f"Base output last dim must be 2*y_dim. Got {out.shape}")
-
-    #     y_dim = D // 2
-    #     mu = out[:, :y_dim]
-    #     logvar = out[:, y_dim:]
-    #     var = torch.exp(logvar)
-
-    #     nll = 0.5 * (math.log(2.0 * math.pi) + logvar + (y - mu).pow(2) / var)
-    #     return nll.mean()
 
