@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from pathlib import Path
 from typing import Dict, Any
 
@@ -27,7 +28,7 @@ def make_common() -> Dict[str, Any]:
             "y_dim": 1,
         },
         "train": {
-            "T": 12000,
+            "T": 20,             # 12000 samples
             "epochs": 1,
             "window": 256,
             "stride": 32,
@@ -37,24 +38,23 @@ def make_common() -> Dict[str, Any]:
             "grad_clip": 1.0,
 
             # If you’re using window weighting across baselines/LT
-            "weighting": "fixed_recency",  # ["uniform", "fixed_recency", "surprise"]
-            "recency_lambda": 1.0,
-            "surprise_alpha": 1.0,
-            "ema_alpha": 0.9,
+            "weighting": "suprise",  # ["uniform", "fixed_recency", "surprise"]
+            "recency_lambda": 0.9,
+            "surprise_alpha": 0.8,
+            "ema_alpha": 0.75,
 
-            # MC controls (optional but recommended)
-            # (You can ignore in models that don't use it.)
-            "K_train": 1,
+            # MC controls (optional)
+            "K_train": 3,
         },
         "eval": {
-            "T_eval": 1000,
+            "T_eval": 10,         # 1000 samples
             "seed_eval": 1234,
             "K_eval": 20,
         },
     }
 
 
-# ---------------- Model-specific configs ---------------- #
+# ---------------- Model-specific configs (NO prefixes) ---------------- #
 
 def make_bbb() -> Dict[str, Any]:
     return {
@@ -68,8 +68,8 @@ def make_dssm() -> Dict[str, Any]:
         "model_name": "DSSM",
         "state_dim": 32,
         "z_dim": 8,
-        "dssm_embed_dim": 70,
-        "dssm_mlp_dim": 55,
+        "embed_dim": 70,
+        "mlp_dim": 55,
     }
 
 
@@ -78,65 +78,61 @@ def make_vrnn() -> Dict[str, Any]:
         "model_name": "VRNN",
         "state_dim": 32,
         "z_dim": 8,
-        "vrnn_latent_dim": 24,
-        "vrnn_hidden_dim": 128,
+        "latent_dim": 24,
+        "hidden_dim": 128,
     }
+
 
 def make_deep_ens() -> Dict[str, Any]:
     return {
         "model_name": "DeepEns",
-        "hidden_ens": 68,
-        "M_ens": 4,
+        "hidden": 68,
+        "M": 4,
     }
+
 
 def make_mcdo() -> Dict[str, Any]:
     return {
         "model_name": "MC-DO",
-        "hidden_mcdo": 136,
+        "hidden": 136,
         "dropout_p": 0.1,
-    }
-
-
-
-def make_ttt() -> Dict[str, Any]:
-    return {
-        "model_name": "TTT",
-        # equalized
-        "hidden_ttt": 96,
-        "ttt_steps": 1,
-        "ttt_lr": 1e-3,
     }
 
 
 def make_lt_unstructured() -> Dict[str, Any]:
     return {
         "model_name": "LT",
-        # Only exact for LT (per your decision)
-        "algo": "exact",
         "structured": False,
 
-        # equalized LT-specific sizes
         "enc_dim": 16,
-        "lt_state_dim": 32,
-        "lt_feat_dim": 16,
-        "lt_z_dim": 8,
-        "lt_K": 1,
-        "lt_head_only": False,
-        "lt_hyper_hidden_dim": 38,
+        "state_dim": 32,
+        "pred_hidden": 16,
+        "z_dim": 8,
 
-        # still include so code path is explicit, even if unused
-        "lt_kl_mc": 3,
+        "lt_head_only": False,
+        "hyper_hidden_dim": 38,
     }
 
 
 def make_lt_structured() -> Dict[str, Any]:
-    cfg = make_lt_unstructured()
-    cfg["structured"] = True
-    return cfg
+    return {
+        "model_name": "LT",
+        "structured": True,
+
+        "enc_dim": 16,
+        "state_dim": 32,
+        "pred_hidden": 16,
+        "z_dim": 8,
+
+        "lt_head_only": False,
+        "hyper_hidden_dim": 38,
+
+        "kl_mc": 3,
+    }
 
 
 def main():
-    p = argparse.ArgumentParser(description="Generate simple per-model JSON configs + common.json.")
+    p = argparse.ArgumentParser(description="Generate per-model JSON configs + common.json.")
     p.add_argument(
         "--out_dir",
         type=str,
@@ -155,9 +151,6 @@ def main():
     _write_json(out_dir / "VRNN.json", make_vrnn())
     _write_json(out_dir / "DeepEns.json", make_deep_ens())
     _write_json(out_dir / "MC-DO.json", make_mcdo())
-    _write_json(out_dir / "TTT.json", make_ttt())
-
-    # LT variants
     _write_json(out_dir / "LT_unstructured.json", make_lt_unstructured())
     _write_json(out_dir / "LT_structured.json", make_lt_structured())
 
@@ -167,37 +160,37 @@ if __name__ == "__main__":
     main()
 
     # 2) Build models + count params + write param_counts.json next to the configs
-    import time
     from utils.model_builders import build_model_from_cfg
     from utils.param_counter import count_parameters, count_test_parameters
 
-    # Re-parse out_dir the same way main() does (simple + robust)
     p = argparse.ArgumentParser(description="Generate configs + param_counts.json")
     p.add_argument("--out_dir", type=str, default="configs/e1_synthetic")
     args = p.parse_args()
     out_dir = Path(args.out_dir)
 
-    # Load the JSONs we just wrote
     common_cfg = json.loads((out_dir / "common.json").read_text())
 
-    # Exclude rules for "test-time parameters"
-    # (These match your param_counter docstrings.)
     exclude_map = {
         "LT": ["posterior"],      # exclude q / posterior nets
         "DSSM": ["post_net"],     # exclude q-net
-        # "VRNN": ["enc"],          # exclude encoder (inference network)
+        # "VRNN": ["enc"],        # optional
     }
 
-    # Iterate all model json files (skip common.json)
     rows: Dict[str, Dict[str, Any]] = {}
 
-    model_paths = sorted([p for p in out_dir.glob("*.json") if (p.name != "common.json" and p.name != "param_counts.json")])
+    model_paths = sorted([p for p in out_dir.glob("*.json")
+                          if (p.name not in {"common.json", "param_counts.json"})])
+
     for mp in model_paths:
         model_cfg = json.loads(mp.read_text())
 
-        model = build_model_from_cfg(model_cfg)
+        # IMPORTANT: build from merged cfg (common + model)
+        run_cfg = dict(common_cfg)
+        run_cfg.update(model_cfg)
 
-        model_name = str(model_cfg.get("model_name", "<?>"))
+        model = build_model_from_cfg(run_cfg)
+
+        model_name = str(run_cfg.get("model_name", "<?>"))
         exclude = exclude_map.get(model_name, [])
 
         total_params = int(count_parameters(model, trainable_only=True))
@@ -210,13 +203,11 @@ if __name__ == "__main__":
             "exclude_substrings": exclude,
         }
 
-    # Print table
-    print(f"\n{'Config':16s} {'Model':10s} {'Total':>10s} {'Test':>10s}")
+    print(f"\n{'Config':18s} {'Model':10s} {'Total':>10s} {'Test':>10s}")
     for k in sorted(rows.keys()):
         r = rows[k]
-        print(f"{k:16s} {r['model_name']:10s} {r['total_params']:10d} {r['test_params']:10d}")
+        print(f"{k:18s} {r['model_name']:10s} {r['total_params']:10d} {r['test_params']:10d}")
 
-    # Save param_counts.json next to the configs
     out_obj = {
         "meta": {
             "generated_by": "utils/gen_config.py",
@@ -225,5 +216,3 @@ if __name__ == "__main__":
         "param_counts": rows,
     }
     _write_json(out_dir / "param_counts.json", out_obj)
-
-

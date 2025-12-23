@@ -17,6 +17,7 @@ pooling/flattening adapters without rewriting everything again.
 from __future__ import annotations
 
 import os
+import json
 import numpy as np
 import torch
 import argparse
@@ -25,6 +26,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
@@ -40,19 +42,16 @@ from models.baselines.deep_ensemble import DeepEnsemble
 from models.baselines.dssm import DSSM
 from models.baselines.mc_dropout import MCDropoutNet
 from models.baselines.mlp import MLP
-from models.baselines.ttt import TTTWrapper
 from models.baselines.vrnn import VRNN
 
 from models.latenttrack import LatentTrack
-from models.backbones.gru_summarizer import GRUSummarizer, Enc
 from models.predictor_template import predictor_template
 
-from training.algorithms import LatentTrackTrainer, TrainerCfg
-
-from utils.checkpoint import save_ensemble, save_lt_bundle, save_single
-from utils.timing import wrap_trainer_for_timing
+from utils.checkpoint import  save_single
 from utils.weights import WindowWeighter
-from utils.save import _to_numpy, save_eval_out_npz
+from utils.config_loader import load_common, load_model, load_all_models
+from utils.gen_config import make_common, make_bbb, make_mcdo, make_deep_ens, make_dssm, make_vrnn, make_lt_structured, make_lt_unstructured
+from utils.model_builders import build_model_from_cfg
 
 def _ensure_BND(x: torch.Tensor) -> torch.Tensor:
     # Accept (B,D) -> (B,1,D)
@@ -194,98 +193,160 @@ class Trainer:
     """Unified trainer for streaming regression experiments.
 
     - Supports LatentTrack and all baselines.
-    - Keeps the existing update logic (exact/chunk/approx for LT; window/stride for baselines).
-    - Later we will inject the (N_t) pooling/flatten adapters here.
+    - Keeps the existing update logic downstream (do not touch).
     """
 
-    def __init__(self, args: argparse.Namespace):
-        self.args = args
+    def __init__(
+        self,
+        config_path: Optional[Path] = None,
+        model_list: Optional[List[str]] = None,
+        auto_gen: bool = True,
+        save_path: Optional[str] = None,
+    ):
+        # --------------------------------------------
+        # 0) pick default config dir and save path
+        # --------------------------------------------
+        self.config_path = Path(config_path) if config_path is not None else Path("configs") / "e1_synthetic"
+        self.save_path = save_path
 
-        # device default
-        if getattr(self.args, "device", None) is None:
-            self.args.device = "cuda" if torch.cuda.is_available() else "cpu"
+        # --------------------------------------------
+        # 1) auto-generate configs if needed
+        # --------------------------------------------
+        if auto_gen:
+            common_fp = self.config_path / "common.json"
+            if (not self.config_path.exists()) or (not common_fp.exists()):
+                self._generate_configs(self.config_path)
 
-        # seed default
-        if getattr(self.args, "seed", None) is None:
-            self.args.seed = 0
+        # --------------------------------------------
+        # 2) load common + model configs
+        # --------------------------------------------
+        self.common_dict = load_common(self.config_path / "common.json")
 
-        # eval defaults (match config naming)
-        if not hasattr(self.args, "T_eval"):
-            self.args.T_eval = self.args.T
-        if not hasattr(self.args, "seed_eval"):
-            self.args.seed_eval = self.args.seed + 10_000
-        if not hasattr(self.args, "K_eval"):
-            self.args.K_eval = getattr(self.args, "K", 1)
+        all_model_dict = load_all_models(self.config_path)
+        if model_list is None or len(model_list) == 0:
+            self.model_dict = all_model_dict
+        else:
+            self.model_dict = {}
+            for m in model_list:
+                self.model_dict[m] = all_model_dict[m]
 
-        # Baseline naming bridge: config uses model_name, scripts often use args.model
-        if getattr(self.args, "model", None) is None and getattr(self.args, "model_name", None) is not None:
-            self.args.model = str(self.args.model_name)
+        # --------------------------------------------
+        # 3) Create args
+        # --------------------------------------------
+        self._create_run_cfgs()
 
-        # Window/stride aliases for LT trainer
-        if getattr(self.args, "W", None) is None and getattr(self.args, "window", None) is not None:
-            self.args.W = int(self.args.window)
-        if getattr(self.args, "S", None) is None and getattr(self.args, "stride", None) is not None:
-            self.args.S = int(self.args.stride)
+    # -------------------- helpers --------------------
 
-        # Make sure both (W,S) and (window,stride) exist if either exists.
-        if getattr(self.args, "window", None) is None and getattr(self.args, "W", None) is not None:
-            self.args.window = int(self.args.W)
-        if getattr(self.args, "stride", None) is None and getattr(self.args, "S", None) is not None:
-            self.args.stride = int(self.args.S)
+    def _create_run_cfgs(self) -> None:
+        """
+        Build:
+        - self.run_cfgs: List[Dict[str, Any]] merged run dicts (one per model)
 
-        # LT naming bridges from gen_config (matches your train_latenttrack.py)
-        if getattr(self.args, "K", None) is None and getattr(self.args, "lt_K", None) is not None:
-            self.args.K = int(self.args.lt_K)
+        Strict policy:
+        - No defaults. Missing keys must raise an error.
+        - common.json is nested {data, train, eval} and is flattened here.
+        - Model configs must already use the exact downstream field names.
+        """
 
-        if getattr(self.args, "structured", None) is None and getattr(self.args, "lt_structured", None) is not None:
-            self.args.structured = bool(self.args.lt_structured)
+        cd = self.common_dict
+        data_dict = cd.get("data", {}) or {}
+        train_dict = cd.get("train", {}) or {}
+        eval_dict = cd.get("eval", {}) or {}
 
-        if getattr(self.args, "kl_mc", None) is None and getattr(self.args, "lt_kl_mc", None) is not None:
-            self.args.kl_mc = int(self.args.lt_kl_mc)
+        # ---- flatten common.json inline ----
+        common_flat: Dict[str, Any] = {"experiment": cd.get("experiment", "")}
 
-        if getattr(self.args, "lt_hidden_dim", None) is None and getattr(self.args, "lt_hyper_hidden_dim", None) is not None:
-            self.args.lt_hidden_dim = int(self.args.lt_hyper_hidden_dim)
+        # data
+        if "N_t" not in data_dict:
+            raise KeyError("common.json missing data.N_t")
+        if "x_dim" not in data_dict:
+            raise KeyError("common.json missing data.x_dim")
+        if "y_dim" not in data_dict:
+            raise KeyError("common.json missing data.y_dim")
 
-    # -------------------- IO helpers (mirrors scripts) --------------------
+        common_flat["N_t"] = int(data_dict["N_t"])
+        common_flat["x_dim"] = int(data_dict["x_dim"])
+        common_flat["y_dim"] = int(data_dict["y_dim"])
 
-    def _default_run_dir(self) -> Path:
-        args = self.args
-        stamp = time.strftime("%Y%m%d_%H%M%S")
+        # train / eval are copied as-is (strict)
+        common_flat.update(train_dict)
+        common_flat.update(eval_dict)
 
-        model_tag = str(getattr(args, "model", getattr(args, "model_name", "model")))
+        # ---- strict common requirements used broadly by trainer ----
+        required_common = ["T", "epochs", "window", "stride", "lr", "seed"]
+        missing_common = [k for k in required_common if k not in common_flat]
+        if missing_common:
+            raise KeyError(
+                f"common.json missing required train/eval keys: {missing_common}. "
+                f"Found keys={sorted(common_flat.keys())}"
+            )
 
-        parts = [
-            model_tag,
-            f"seed{getattr(args, 'seed', 0)}",
-            f"T{getattr(args, 'T', 'na')}",
-        ]
+        # ---- build run cfgs ----
+        self.run_cfgs = {}
 
-        if hasattr(args, "window"):
-            parts.append(f"W{getattr(args, 'window')}")
-        if hasattr(args, "stride"):
-            parts.append(f"S{getattr(args, 'stride')}")
+        for stem, mcfg in self.model_dict.items():
+            if not isinstance(mcfg, dict):
+                raise TypeError(f"Model config '{stem}' must be a dict, got {type(mcfg)}")
 
-        # LT add-ons
-        if model_tag.lower() in ["latenttrack", "lt"]:
-            parts.insert(0, "latenttrack")
-            parts.append(str(getattr(args, "algo", "algo")))
-            parts.append("structured" if getattr(args, "structured", False) else "unstructured")
+            if "model_name" not in mcfg:
+                raise KeyError(f"Model config '{stem}' missing required key 'model_name'")
 
-        run_name = getattr(args, "run_name", "")
-        if run_name:
-            parts.append(run_name)
+            run_cfg = dict(common_flat)
+            run_cfg.update(mcfg)  # model overrides common
+            run_cfg["config_stem"] = stem
 
-        parts.append(stamp)
+            # ---- strict per-model requirements (minimal but useful) ----
+            # (These are the keys your downstream train_* almost certainly touches.)
+            model_name = str(run_cfg["model_name"])
+            if model_name == "BBB":
+                req = ["hidden"]
+            elif model_name == "DSSM":
+                req = ["state_dim", "z_dim", "embed_dim", "mlp_dim"]
+            elif model_name == "VRNN":
+                req = ["state_dim", "z_dim", "latent_dim", "hidden_dim"]
+            elif model_name == "DeepEns":
+                req = ["hidden", "M"]
+            elif model_name == "MC-DO":
+                req = ["hidden", "dropout_p"]
+            elif model_name == "LT":
+                # LT always needs these; structured additionally needs kl_mc (if your LT ctor expects it)
+                req = ["structured", "enc_dim", "state_dim", "z_dim", "pred_hidden", "hyper_hidden_dim", "lt_head_only"]
+                if bool(run_cfg.get("structured")):
+                    # If you truly want strict, require kl_mc for structured.
+                    req += ["kl_mc"]
+            else:
+                raise ValueError(f"Unknown model_name '{model_name}' in config '{stem}'")
 
-        root = Path("runs") / ("latenttrack" if model_tag.lower() in ["latenttrack", "lt"] else "baselines")
-        return root / "_".join(parts)
+            missing = [k for k in req if k not in run_cfg]
+            if missing:
+                raise KeyError(
+                    f"Config '{stem}' (model_name={model_name}) missing required keys: {missing}. "
+                    f"Keys present={sorted(run_cfg.keys())}"
+                )
 
-    def _ckpt_path(self, run_dir: Path, tag: str) -> Path:
-        args = self.args
-        model_tag = str(getattr(args, "model", getattr(args, "model_name", "model")))
-        if model_tag.lower() in ["latenttrack", "lt"]:
-            return run_dir / f"latenttrack_{getattr(args, 'algo', 'algo')}_{tag}.pt"
-        return run_dir / f"{model_tag}_{tag}.pt"
+            self.run_cfgs[stem] = SimpleNamespace(**run_cfg)
+
+
+
+    @staticmethod
+    def _generate_configs(out_dir: Path) -> None:
+        """Generate common.json + per-model jsons (no CLI parsing, pure function calls)."""
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        def _write(p: Path, obj: Dict[str, Any]) -> None:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(obj, indent=2))
+            print(f"[trainer] wrote {p}")
+
+        # common + models (using gen_config's maker functions) 【turn17file0†L16-L111】
+        _write(out_dir / "common.json", make_common())
+        _write(out_dir / "BBB.json", make_bbb())
+        _write(out_dir / "DSSM.json", make_dssm())
+        _write(out_dir / "VRNN.json", make_vrnn())
+        _write(out_dir / "DeepEns.json", make_deep_ens())
+        _write(out_dir / "MC-DO.json", make_mcdo())
+        _write(out_dir / "LT_unstructured.json", make_lt_unstructured())
+        _write(out_dir / "LT_structured.json", make_lt_structured())
 
     # -------------------- Data helpers --------------------
 
@@ -297,7 +358,7 @@ class Trainer:
 
         This matches SyntheticE1 which yields (N_t, D) per time step.
         """
-        args = self.args
+        args = next(iter(self.run_cfgs.values()))
         ds = SyntheticE1(T=args.T, seed=args.seed, N_t=getattr(args, "N_t", 1))
         loader = DataLoader(ds, batch_size=1, num_workers=0)
 
@@ -346,8 +407,8 @@ class Trainer:
             series__cov1        : (T,)
             series__cov2        : (T,)
         """
-        args = self.args
-        device = args.device
+        args = SimpleNamespace(**self.common_dict["eval"])
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         K = int(getattr(model, "M", getattr(args, "K_eval", 1)))
 
         model.eval()
@@ -560,7 +621,7 @@ class Trainer:
             series__cov2        : (T,)
         """
         args = self.args
-        device = args.device
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         K = int(getattr(args, "K_eval", 1))
         K_state = int(getattr(args, "K_state", 1))  # posterior samples for update_state; keep 1 unless you need otherwise
 
@@ -756,95 +817,34 @@ class Trainer:
 
         return out
 
-    @torch.no_grad()
-    def eval_regression_ensemble(self, ens: DeepEnsemble) -> Dict[str, float]:
-        args = self.args
-        device = args.device
-
-        for m in ens.members:
-            m.eval()
-
-        ds = SyntheticE1(T=args.T_eval, seed=args.seed_eval)
-        loader = DataLoader(ds, batch_size=1, num_workers=0)
-
-        mse = 0.0
-        n = 0
-        for x, y, _t in loader:
-            x, y = x.to(device), y.to(device)
-            outs = []
-            for m in ens.members:
-                yhat = m(x)  # [1,2]
-                mu, _logvar = torch.chunk(yhat, 2, dim=-1)
-                outs.append(mu)
-            mu_mean = torch.stack(outs, dim=0).mean(dim=0)
-            mse += F.mse_loss(mu_mean, y).item()
-            n += 1
-
-        mse = mse / max(1, n)
-        print(f"[test][DeepEns] MSE {mse:.4f}")
-        return {"mse": float(mse)}
-
-    @torch.no_grad()
-    def eval_latenttrack(self, lt: LatentTrack, enc: nn.Module, summ: nn.Module) -> Dict[str, float]:
-        """Mirrors eval_latenttrack() in train_latenttrack.py."""
-        args = self.args
-        device = args.device
-
-        lt.eval()
-        enc.eval()
-        summ.eval()
-
-        ds = SyntheticE1(T=args.T_eval, seed=args.seed_eval)
-        loader = DataLoader(ds, batch_size=1, num_workers=0)
-
-        s_prev = summ.init_state(batch_size=1, device=device)
-
-        mse = 0.0
-        n = 0
-        for x, y, _t in loader:
-            x, y = x.to(device), y.to(device)
-
-            mean, _var = lt.predict_mixture(s_prev, x, K=args.K_eval)
-            mse += F.mse_loss(mean, y).item()
-
-            e_t = enc(x, y)
-            s_prev = summ(s_prev, e_t).detach()
-            n += 1
-
-        mse = mse / max(1, n)
-        print(f"[test][LT] MSE {mse:.4f}")
-        return {"mse": float(mse)}
-
     # -------------------- Public entrypoint --------------------
 
     def train(self) -> TrainReturn:
         """Dispatch based on args.model / args.model_name."""
-        name = str(getattr(self.args, "model", getattr(self.args, "model_name", ""))).lower()
-        if name in ["bbb"]:
-            return self.train_bbb()
-        if name in ["dssm"]:
-            return self.train_dssm()
-        if name in ["vrnn"]:
-            return self.train_vrnn()
-        if name in ["deepens", "deep_ensemble", "deep-ensemble", "deepens."]:
-            return self.train_deep_ensemble()
-        if name in ["mc-do", "mc_dropout", "mc-dropout", "mcdo"]:
-            return self.train_mc_dropout()
-        if name in ["ttt"]:
-            return self.train_ttt()
-        if name in ["lt", "latenttrack"]:
-            return self.train_latenttrack()
-        raise ValueError(f"Unknown model '{name}' (args.model={getattr(self.args,'model',None)})")
+        for name, args in self.run_cfgs.items():
+            if name in ["bbb", "BBB"]:
+                return self.train_bbb()
+            if name in ["dssm", "DSSM"]:
+                return self.train_dssm()
+            if name in ["vrnn", "VRNN"]:
+                return self.train_vrnn()
+            if name in ["deepens", "deep_ensemble", "deep-ensemble", "deepens.", "DeepEns"]:
+                return self.train_deep_ensemble()
+            if name in ["mc-do", "mc_dropout", "mc-dropout", "mcdo", "MC-DO"]:
+                return self.train_mc_dropout()
+            if name in ["lt", "latenttrack", "LT_structured", "LT_unstructured"]:
+                return self.train_latenttrack()
+            raise ValueError(f"Unknown model '{name}' (args.model={getattr(args,'model_name',None)})")
 
     # -------------------- Baselines (ported from train_baselines.py) --------------------
 
     def train_bbb(self) -> TrainReturn:
-        args = self.args
-        device = args.device
+        args = self.run_cfgs["BBB"]
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         seed = args.seed
         _seed_all(args.seed)
 
-        save_path = args.save_path
+        save_path = self.save_path
         if save_path is not None:
             experiment = args.experiment
             model_name = "BBB"
@@ -860,7 +860,7 @@ class Trainer:
         model = BBBMLP(in_dim=1, hidden=args.hidden, out_dim=1).to(device)
         opt = torch.optim.Adam(model.parameters(), lr=args.lr)
 
-        K = args.K
+        K = args.K_train
         W = args.window
         S = args.stride
         N_t = args.N_t
@@ -1004,12 +1004,12 @@ class Trainer:
         return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
 
     def train_dssm(self) -> TrainReturn:
-        args = self.args
-        device = args.device
+        args = self.run_cfgs["DSSM"]
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         seed = args.seed
         _seed_all(seed)
 
-        save_path = args.save_path
+        save_path = self.save_path
         if save_path is not None:
             experiment = args.experiment
             model_name = "DSSM"
@@ -1124,12 +1124,12 @@ class Trainer:
 
 
     def train_vrnn(self) -> TrainReturn:
-        args = self.args
-        device = args.device
+        args = self.run_cfgs["VRNN"]
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         seed = args.seed
         _seed_all(seed)
 
-        save_path = args.save_path
+        save_path = self.save_path
         if save_path is not None:
             experiment = args.experiment
             model_name = "VRNN"
@@ -1259,12 +1259,12 @@ class Trainer:
 
 
     def train_deep_ensemble(self) -> TrainReturn:
-        args = self.args
-        device = args.device
+        args = self.run_cfgs["DeepEns"]
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         seed = args.seed
         _seed_all(seed)
 
-        save_path = args.save_path
+        save_path = self.save_path
         if save_path is not None:
             experiment = args.experiment
             model_name = "DeepEnsemble"
@@ -1409,12 +1409,12 @@ class Trainer:
 
 
     def train_mc_dropout(self) -> TrainReturn:
-        args = self.args
-        device = args.device
+        args = self.run_cfgs["MC-DO"]
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         seed = args.seed
         _seed_all(seed)
 
-        save_path = args.save_path
+        save_path = self.save_path
         if save_path is not None:
             experiment = args.experiment
             model_name = "MC-DO"
@@ -1560,97 +1560,16 @@ class Trainer:
         test_metrics = self.eval_regression(model, save_folder)
         return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
 
-    def train_ttt(self) -> TrainReturn:
-        args = self.args
-        device = args.device
-        _seed_all(args.seed)
-
-        x_seq, y_seq = self.materialize_stream()
-        x_seq = x_seq.to(device)
-        y_seq = y_seq.to(device)
-        T = x_seq.shape[0]
-
-        base = MLP(in_dim=1, hidden=args.hidden, out_dim=1, dropout_p=0.0).to(device)
-        model = TTTWrapper(base, steps=args.ttt_steps, lr=args.ttt_lr).to(device)
-        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
-
-        W = args.window
-        S = args.stride
-
-        weighter = WindowWeighter(
-            weighting=getattr(args, "weighting", "uniform"),
-            recency_lambda=getattr(args, "recency_lambda", 1.0),
-            surprise_alpha=getattr(args, "surprise_alpha", 1.0),
-            ema_alpha=getattr(args, "ema_alpha", 0.9),
-        )
-
-        last_logs: Dict[str, float] = {}
-        for ep in range(1, args.epochs + 1):
-            model.train()
-            weighter.reset()
-
-            logs: Dict[str, float] = {"mse": 0.0}
-            n = 0
-
-            for t in range(T):
-                end = t + 1
-                do_update = (end % S == 0) or (end == T)
-                if not do_update:
-                    continue
-
-                start = max(0, end - W)
-                L = end - start
-                if L <= 0:
-                    continue
-
-                mses: List[torch.Tensor] = []
-                for u in range(start, end):
-                    x_u = x_seq[u : u + 1]
-                    y_u = y_seq[u : u + 1]
-                    yhat = model.base(x_u)
-                    mses.append(F.mse_loss(yhat, y_u))
-
-                mses_t = torch.stack(mses, dim=0)  # [L]
-                w = weighter.compute_weights(mses_t.detach())
-                den = torch.clamp(w.sum(), min=1e-8)
-                w_norm = (w / den).to(device)
-
-                # Training loss is weighted MSE on base params
-                opt.zero_grad(set_to_none=True)
-                loss = (w_norm * mses_t).sum()
-                loss.backward()
-                if getattr(args, "grad_clip", 0.0) > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                opt.step()
-
-                logs["mse"] += float(loss.item())
-                n += L
-
-            logs["mse"] /= max(1, n)
-            print(f"[TTT][ep {ep}] MSE {logs['mse']:.4f}")
-            last_logs = logs
-
-        ckpt_path: Optional[Path] = None
-        if getattr(args, "save", False):
-            run_dir = Path(args.save_dir) if getattr(args, "save_dir", "") else self._default_run_dir()
-            run_dir.mkdir(parents=True, exist_ok=True)
-            ckpt_path = self._ckpt_path(run_dir, tag="final")
-            save_single(ckpt_path, model, opt, args=args, metrics=last_logs, epoch=args.epochs)
-            print(f"[TTT] Saved checkpoint: {ckpt_path}")
-
-        test_metrics = self.eval_regression(model.base)
-        return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=ckpt_path)
-
     # -------------------- LatentTrack --------------------
 
     def train_latenttrack(self) -> TrainReturn:
-        args = self.args
-        device = args.device
+        args = self.run_cfgs.get("LT_structured") if "LT_structured" in self.run_cfgs.keys() else self.run_cfgs["LT_unstructured"] 
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         seed = args.seed
         _seed_all(seed)
 
         structured = bool(getattr(args, "structured", False))
-        save_path = getattr(args, "save_path", None)
+        save_path = self.save_path
         if save_path is not None:
             experiment = args.experiment
             model_name = "LT"
@@ -1668,18 +1587,22 @@ class Trainer:
         x_dim = int(getattr(args, "x_dim", x_seq.shape[-1]))
         y_dim = int(getattr(args, "y_dim", y_seq.shape[-1]))
 
-        enc_dim = int(getattr(args, "enc_dim", 32))
-        h_dim = int(getattr(args, "state_dim", 64))
-        z_dim = int(getattr(args, "z_dim", 8))
+        lt_head_only = bool(args.lt_head_only)
+        pred_hidden = int(args.pred_hidden)
 
-        K_train = int(getattr(args, "K_train", getattr(args, "K", 1)))
-        beta = float(getattr(args, "beta", 1.0))
-        kl_mc = int(getattr(args, "kl_mc", 1))
+        hyper_hidden_dim = int(args.hyper_hidden_dim)
+        enc_dim = int(args.enc_dim)
+        h_dim = int(args.state_dim)
+        z_dim = int(args.z_dim)
+
+        K_train = int(args.K_train)
+        beta = float(args.beta)
+        kl_mc = getattr(args,'kl_mc', None)
 
         predictor = predictor_template(
             x_dim=x_dim,
             y_dim=y_dim,
-            hidden_dim=int(getattr(args, "pred_hidden", 64)),
+            hidden_dim=pred_hidden,
         )
         for p in predictor.parameters():
             p.requires_grad_(False)
@@ -1699,10 +1622,10 @@ class Trainer:
             y_dim=y_dim,
             z_dim=z_dim,
             K=K_train,
-            hyper_hidden_dim=int(getattr(args, "hyper_hidden_dim", 128)),
+            hyper_hidden_dim=hyper_hidden_dim,
             enc_dim=enc_dim,
             predictor=predictor,
-            lt_head_only=bool(getattr(args, "lt_head_only", False)),
+            lt_head_only=lt_head_only,
             structured=structured,
             kl_mc=kl_mc,
         ).to(device)
@@ -1840,79 +1763,38 @@ class Trainer:
 
 
 if __name__ == "__main__":
-    from types import SimpleNamespace
+    from pathlib import Path
 
-    def run(model: str, **kw):
-        args = SimpleNamespace(model=model, **COMMON, **kw)
-        ret = Trainer(args).train()
-        print(f"[SMOKE][{model}] train_logs={ret.logs} test={ret.test_metrics} ckpt={ret.ckpt_path}")
-        return ret
+    # ------------------------------------------------------------
+    # User edits:
+    #   - model_list:
+    #       None or []  -> run ALL models found in config dir
+    #       ["VRNN", "LT_unstructured", ...] -> run subset by config stem
+    #   - config_path: directory that contains common.json + per-model .json files
+    #   - auto_gen: if True and configs missing, auto-write them
+    # ------------------------------------------------------------
+    model_list = []  # [] / None -> run all
+    config_path = Path("configs") / "e1_synthetic"
+    auto_gen = True
+    save_path = "results"
 
-    # Pick one:
-    model = "lt_unstruct"  # "deep_ensemble" | "mc_dropout" | "dssm" | "vrnn" | "lt_unstruct" | "lt_struct" | "bbb"
-
-    COMMON = dict(
-    experiment="smoke_test",
-    T=20,
-    T_eval=25,
-    seed=0,
-    seed_eval=123,
-    K_eval=3,
-    device="cuda" if torch.cuda.is_available() else "cpu",
-    lr=1e-3,
-    epochs=1,
-    window=4,
-    stride=2,
-    weighting="suprise",
-    recency_lambda=0.75,
-    surprise_alpha=0.8,
-    ema_alpha=0.9,
-    beta=1.0,
-    save_path="results",
-    K=5,
-    N_t=9,
+    trainer = Trainer(
+        config_path=config_path,
+        model_list=model_list,
+        auto_gen=auto_gen,
+        save_path=save_path,
     )
 
-    if model == "bbb":
-        run("bbb", hidden=64)
+    # run_cfgs is a dict: {stem: SimpleNamespace}
+    for stem, args in trainer.run_cfgs.items():
+        print("\n" + "=" * 100)
+        print(f"[RUN] stem={stem} | model_name={getattr(args, 'model_name', None)}")
+        print("=" * 100)
 
-    elif model == "deep_ensemble":
-        run("deep_ensemble", hidden=64, M=6)
+        ret = trainer.train()
 
-    elif model == "mc_dropout":
-        run("mc_dropout", hidden=64, dropout_p=0.1)
-
-    elif model == "dssm":
-        run("dssm", state_dim=64, z_dim=8)
-
-    elif model == "vrnn":
-        run("vrnn", state_dim=64, z_dim=8)
-
-    elif model == "lt_unstruct":
-        run(
-            "latenttrack",
-            algo="exact",
-            structured=False,
-            kl_mc=1,
-            lt_state_dim=64,
-            lt_z_dim=8,
-            enc_dim=32,
-            lt_hidden_dim=64,
-        )
-
-    elif model == "lt_struct":
-        run(
-            "latenttrack",
-            algo="exact",
-            structured=True,
-            kl_mc=1,
-            lt_state_dim=64,
-            lt_z_dim=8,
-            enc_dim=32,
-            lt_hidden_dim=64,
-        )
-
-    else:
-        raise ValueError(f"Unknown model selector: {model}")
-
+        print(f"[DONE] stem={stem}")
+        print(f"  logs       : {ret.logs}")
+        print(f"  test       : {ret.test_metrics}")
+        print(f"  ckpt_path  : {ret.ckpt_path}")
 

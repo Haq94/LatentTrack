@@ -1,7 +1,7 @@
 {
   "meta": {
     "generated_by": "utils/gen_config.py",
-    "generated_at": "2025-12-17 20:58:25"
+    "generated_at": "2025-12-23 07:29:13"
   },
   "param_counts": {
     "BBB": {
@@ -44,12 +44,6 @@
       "model_name": "MC-DO",
       "total_params": 19178,
       "test_params": 19178,
-      "exclude_substrings": []
-    },
-    "TTT": {
-      "model_name": "TTT",
-      "total_params": 289,
-      "test_params": 289,
       "exclude_substrings": []
     },
     "VRNN": {

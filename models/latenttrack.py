@@ -131,7 +131,7 @@ class LatentTrack(nn.Module):
         self.lt_head_only = bool(lt_head_only)
 
         self.structured = bool(structured)
-        self.kl_mc = int(kl_mc)
+        self.kl_mc = kl_mc
 
         # Encoder and summarizer
         self.enc = enc if enc is not None else Enc(x_dim=x_dim, y_dim=y_dim, enc_dim=enc_dim)

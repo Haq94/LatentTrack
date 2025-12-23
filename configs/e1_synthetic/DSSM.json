@@ -2,6 +2,6 @@
   "model_name": "DSSM",
   "state_dim": 32,
   "z_dim": 8,
-  "dssm_embed_dim": 70,
-  "dssm_mlp_dim": 55
+  "embed_dim": 70,
+  "mlp_dim": 55
 }

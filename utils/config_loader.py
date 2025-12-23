@@ -16,11 +16,9 @@ def load_json(path: str | Path) -> Dict[str, Any]:
         raise ValueError(f"Config must be a JSON object (dict). Got: {type(obj)}")
     return obj
 
-
 def load_common(common_path: str | Path) -> Dict[str, Any]:
     """Load common.json (data/train/eval only)."""
     return load_json(common_path)
-
 
 def load_model(model_path: str | Path) -> Dict[str, Any]:
     """Load a per-model architecture config."""
@@ -28,7 +26,6 @@ def load_model(model_path: str | Path) -> Dict[str, Any]:
     if "model_name" not in cfg:
         raise ValueError(f"Model config missing required key 'model_name': {model_path}")
     return cfg
-
 
 def load_all_models(cfg_dir: str | Path) -> Dict[str, Dict[str, Any]]:
     """
@@ -56,7 +53,6 @@ def load_all_models(cfg_dir: str | Path) -> Dict[str, Dict[str, Any]]:
             out[p.stem] = cfg
 
     return out
-
 
 if __name__ == "__main__":
     cfg_dir = Path("configs") / "e1_synthetic"

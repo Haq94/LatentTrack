@@ -1,6 +1,0 @@
-{
-  "model_name": "TTT",
-  "hidden_ttt": 96,
-  "ttt_steps": 1,
-  "ttt_lr": 0.001
-}
