@@ -1,15 +1,21 @@
-# models\baselines\dssm.py
+# models/baselines/dssm.py
 
 """
 Deterministic + Stochastic State-Space Model (DSSM) baseline.
-A simple RSSM-like model:
-    h_t = GRU(h_{t-1}, phi(e_t))            (deterministic state)
-    prior:   p(z_t | h_{t-1}) = N(mu_p, sigma_p)
-    post:    q(z_t | h_{t-1}, e_t) = N(mu_q, sigma_q)
-    decoder: p(y_t | h_t, z_t, x_t) = N(mu_y, diag(sigma_y^2))
-We train with one-step ELBO per step.
+
+RSSM-like:
+  r_{t,i} = phi_e([x_{t,i}, y_{t,i}])
+  r_t     = mean_i r_{t,i}                  (N_t-aware pooling)
+  h_t     = GRU(r_t, h_{t-1})               (deterministic state)
+
+  prior:   p(z_t | h_{t-1})
+  post:    q(z_t | h_{t-1}, r_t)
+  dec:     p(y_{t,i} | h_t, z_t, x_{t,i})
+
+Training: one-step loss (NLL + beta * KL) with MC over q(z_t).
 """
-from typing import Tuple, Dict
+
+from typing import Dict
 import math
 
 import torch
@@ -17,39 +23,89 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def normal_kl(mu_q, logvar_q, mu_p, logvar_p):
-    # KL(q||p) for diagonal Gaussians
-    return 0.5 * (logvar_p - logvar_q + (torch.exp(logvar_q) + (mu_q - mu_p).pow(2)) / torch.exp(logvar_p) - 1.0)
+# --------------------------- helpers ---------------------------
 
+def _ensure_BND(x: torch.Tensor) -> torch.Tensor:
+    """
+    Make x shape (B, N, D). Accepts (B,D) or (B,N,D).
+    """
+    if x.ndim == 2:
+        return x.unsqueeze(1)
+    if x.ndim == 3:
+        return x
+    raise ValueError(f"Expected (B,D) or (B,N,D), got {tuple(x.shape)}")
+
+
+def _pool_mean_BD(x_bnd: torch.Tensor) -> torch.Tensor:
+    """
+    Mean-pool over N: (B,N,D) -> (B,D)
+    """
+    return x_bnd.mean(dim=1)
+
+
+def diag_normal_kl(mu_q, logvar_q, mu_p, logvar_p, eps: float = 1e-12) -> torch.Tensor:
+    """
+    KL[ N(mu_q, var_q) || N(mu_p, var_p) ] for diagonal Gaussians.
+    Returns tensor shaped like mu_q (e.g., (B,z_dim)).
+    """
+    var_q = torch.exp(logvar_q).clamp_min(eps)
+    var_p = torch.exp(logvar_p).clamp_min(eps)
+    return 0.5 * (torch.log(var_p) - torch.log(var_q) + (var_q + (mu_q - mu_p).pow(2)) / var_p - 1.0)
+
+
+# --------------------------- model ---------------------------
 
 class DSSM(nn.Module):
-    def __init__(self, x_dim: int, y_dim: int, h_dim: int = 128, z_dim: int = 16, e_dim: int = 128, hidden_dim: int = 128):
+    def __init__(
+        self,
+        x_dim: int,
+        y_dim: int,
+        h_dim: int = 128,
+        z_dim: int = 16,
+        e_dim: int = 128,
+        hidden_dim: int = 128,
+    ):
         super().__init__()
-        self.x_dim, self.y_dim, self.h_dim, self.z_dim, self.e_dim, self.hidden_dim = x_dim, y_dim, h_dim, z_dim, e_dim, hidden_dim
+        self.x_dim = int(x_dim)
+        self.y_dim = int(y_dim)
+        self.h_dim = int(h_dim)
+        self.z_dim = int(z_dim)
+        self.e_dim = int(e_dim)
+        self.hidden_dim = int(hidden_dim)
 
+        # per-point embedding r_{t,i} = phi_e([x_{t,i}, y_{t,i}])
         self.phi_e = nn.Sequential(
-            nn.Linear(x_dim + y_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, e_dim), nn.ReLU()
+            nn.Linear(self.x_dim + self.y_dim, self.hidden_dim),
+            nn.ReLU(),
+            nn.Linear(self.hidden_dim, self.e_dim),
+            nn.ReLU(),
         )
-        self.gru = nn.GRUCell(e_dim, h_dim)
+
+        # deterministic transition
+        self.gru = nn.GRUCell(self.e_dim, self.h_dim)
 
         # prior p(z_t | h_{t-1})
         self.prior_net = nn.Sequential(
-            nn.Linear(h_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, 2 * z_dim)
-        )
-        # posterior q(z_t | h_{t-1}, e_t)
-        self.post_net = nn.Sequential(
-            nn.Linear(h_dim + e_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, 2 * z_dim)
-        )
-        # decoder p(y_t | x_t, z_t, h_t)
-        self.dec = nn.Sequential(
-            nn.Linear(h_dim + z_dim + x_dim, hidden_dim), nn.ReLU(),
-            nn.Linear(hidden_dim, 2 * y_dim)
+            nn.Linear(self.h_dim, self.hidden_dim),
+            nn.ReLU(),
+            nn.Linear(self.hidden_dim, 2 * self.z_dim),
         )
 
-    def init_state(self, batch_size: int, device=None):
+        # posterior q(z_t | h_{t-1}, r_t)
+        self.post_net = nn.Sequential(
+            nn.Linear(self.h_dim + self.e_dim, self.hidden_dim),
+            nn.ReLU(),
+            nn.Linear(self.hidden_dim, 2 * self.z_dim),
+        )
+
+        # decoder p(y_{t,i} | h_t, z_t, x_{t,i})
+        self.dec = nn.Sequential(
+            nn.Linear(self.h_dim + self.z_dim + self.x_dim, self.hidden_dim),
+            nn.ReLU(),
+            nn.Linear(self.hidden_dim, 2 * self.y_dim),
+        )
+
+    def init_state(self, batch_size: int, device=None) -> torch.Tensor:
         device = device or next(self.parameters()).device
         return torch.zeros(batch_size, self.h_dim, device=device)
 
@@ -62,100 +118,131 @@ class DSSM(nn.Module):
         K: int = 1,
     ):
         """
-        One-step ELBO for DSSM:
+        N_t-aware one-step loss = NLL + beta * KL.
 
-            ELBO_t = E_{q(z_t)}[ log p(y_t | x_t, z_t, h_t) ] - beta * KL(q || p)
-
-        where q and p are diagonal Gaussians. `K` controls the number of
-        Monte Carlo samples used to approximate the expectation over q.
-
-        Args:
-            h_prev: [B, h_dim] previous deterministic state.
-            x_t   : [B, x_dim]
-            y_t   : [B, y_dim]
-            beta  : KL weight
-            K     : number of Monte Carlo samples from q(z_t | ...)
-
-        Returns:
-            elbo : scalar (torch.Tensor)
-            stats: dict with float('nll', 'kl', 'elbo')
-            h_t  : [B, h_dim] next deterministic state
+        If x_t,y_t are (B,N_t,D), we:
+          - compute per-point embeddings r_{t,i} = phi_e([x_{t,i}, y_{t,i}])
+          - pool: r_t = mean_i r_{t,i} for posterior + GRU update
+          - score reconstruction per-point: sum_i log p(y_{t,i} | x_{t,i}, z_t, h_t)
         """
-        # Embed observation pair
-        e_t = self.phi_e(torch.cat([x_t, y_t], dim=-1))
+        x_bnd = _ensure_BND(x_t)
+        y_bnd = _ensure_BND(y_t)
+        B, N_t, D_x = x_bnd.shape
+        _, _, D_y = y_bnd.shape
 
-        # Prior from h_{t-1}: p(z_t | h_{t-1})
+        # flatten points for embedding / decode
+        x_flat = x_bnd.reshape(B * N_t, D_x)  # (B*N_t, D_x)
+        y_flat = y_bnd.reshape(B * N_t, D_y)  # (B*N_t, D_y)
+
+        # per-point embeddings then mean pool: r_t = mean_i r_{t,i}
+        r_flat = self.phi_e(torch.cat([x_flat, y_flat], dim=-1))              # (B*N_t, e_dim)
+        r_bne = r_flat.reshape(B, N_t, self.e_dim)                            # (B, N_t, e_dim)
+        r_t = _pool_mean_BD(r_bne)                                            # (B, e_dim)
+
+        # deterministic update h_t (does NOT depend on z_t in DSSM)
+        h_t = self.gru(r_t, h_prev)                                           # (B, h_dim)
+
+        # prior p(z_t | h_{t-1})
         prior_stats = self.prior_net(h_prev)
         mu_p, logvar_p = torch.chunk(prior_stats, 2, dim=-1)
 
-        # Posterior: q(z_t | h_{t-1}, e_t)
-        post_stats = self.post_net(torch.cat([h_prev, e_t], dim=-1))
+        # posterior q(z_t | h_{t-1}, r_t)
+        post_stats = self.post_net(torch.cat([h_prev, r_t], dim=-1))
         mu_q, logvar_q = torch.chunk(post_stats, 2, dim=-1)
-
-        # Deterministic state update h_t (DSSM h_t does NOT depend on z_t)
-        h_t = self.gru(e_t, h_prev)
-
-        # KL(q || p): analytic for diagonal Gaussians, no MC needed
-        kl = normal_kl(mu_q, logvar_q, mu_p, logvar_p)  # [B, z_dim]
-        kl = kl.flatten(1).sum(-1).mean()               # scalar
-
-        # Monte Carlo estimation of E_q[ -log p(y_t | x_t, z_t, h_t) ]
         std_q = torch.exp(0.5 * logvar_q)
 
-        nll_acc = 0.0
-        for _ in range(K):
-            eps = torch.randn_like(std_q)
-            z_t = mu_q + std_q * eps                     # [B, z_dim]
+        # KL analytic
+        kl = diag_normal_kl(mu_q, logvar_q, mu_p, logvar_p)   # (B,z_dim)
+        kl = kl.flatten(1).sum(-1).mean()                     # scalar
 
-            dec_stats = self.dec(torch.cat([h_t, z_t, x_t], dim=-1))
-            mu_y, logvar_y = torch.chunk(dec_stats, 2, dim=-1)  # [B, y_dim]
+        # MC estimate of E_q[NLL]
+        nll_acc = torch.zeros((), device=h_prev.device, dtype=h_prev.dtype)
 
-            # per-sample NLL (Gaussian, diagonal)
+        # Expand h_t once for decode
+        h_rep = h_t.unsqueeze(1).expand(B, N_t, self.h_dim).reshape(B * N_t, self.h_dim)
+
+        for _ in range(int(K)):
+            z_t = mu_q + std_q * torch.randn_like(std_q)  # (B,z_dim)
+            z_rep = z_t.unsqueeze(1).expand(B, N_t, self.z_dim).reshape(B * N_t, self.z_dim)
+
+            dec_stats = self.dec(torch.cat([h_rep, z_rep, x_flat], dim=-1))   # (B*N_t, 2*D_y)
+            mu_y, logvar_y = torch.chunk(dec_stats, 2, dim=-1)                # (B*N_t, D_y)
+
+            var_y = torch.exp(logvar_y).clamp_min(1e-12)
+            logvar_eff = torch.log(var_y)
+
             nll_terms = 0.5 * (
                 math.log(2 * math.pi)
-                + logvar_y
-                + (y_t - mu_y).pow(2) / torch.exp(logvar_y)
-            )                                           # [B, y_dim]
+                + logvar_eff
+                + (y_flat - mu_y).pow(2) / var_y
+            )  # (B*N_t, D_y)
 
-            # sum over output dims, mean over batch -> scalar
-            nll_sample = nll_terms.flatten(1).sum(-1).mean()
-            nll_acc = nll_acc + nll_sample
+            # sum over y-dim and points, mean over batch
+            nll_k = nll_terms.sum(dim=-1).view(B, N_t).sum(dim=-1).mean()
+            nll_acc = nll_acc + nll_k
 
-        # Average over MC samples to approximate E_q[ NLL ]
         nll = nll_acc / float(K)
+        loss = nll + float(beta) * kl
 
-        elbo = -(nll + beta * kl)
-        stats = {
+        stats: Dict[str, float] = {
             "nll": float(nll.item()),
             "kl": float(kl.item()),
-            "elbo": float(elbo.item()),
+            "loss": float(loss.item()),
         }
-        return elbo, stats, h_t
-
+        return loss, stats, h_t
 
     @torch.no_grad()
     def predict(self, h_prev: torch.Tensor, x_t: torch.Tensor, K: int = 10):
-        # Predictive under prior
+        """
+        Prior predictive samples:
+          z_t ~ p(z_t | h_{t-1})
+          y_{t,i} ~ p(y_{t,i} | h_{t-1}, z_t, x_{t,i})
+
+        x_t can be (B,Dx) or (B,N_t,Dx).
+        Returns:
+          mu_y_samps:     (K, B*N_t, D_y)
+          logvar_y_samps: (K, B*N_t, D_y)
+        """
+        x_bnd = _ensure_BND(x_t)
+        B, N_t, D_x = x_bnd.shape
+        x_flat = x_bnd.reshape(B * N_t, D_x)
+
         prior_stats = self.prior_net(h_prev)
         mu_p, logvar_p = torch.chunk(prior_stats, 2, dim=-1)
         std_p = torch.exp(0.5 * logvar_p)
+
+        h_rep = h_prev.unsqueeze(1).expand(B, N_t, self.h_dim).reshape(B * N_t, self.h_dim)
+
         mu_y_arr, logvar_y_arr = [], []
-        for _ in range(K):
-            z_t = mu_p + std_p * torch.randn_like(std_p)
-            h_t = h_prev
-            dec_stats = self.dec(torch.cat([h_t, z_t, x_t], dim=-1))
-            mu_y, logvar_y = torch.chunk(dec_stats, 2, dim=-1)
+        for _ in range(int(K)):
+            z_t = mu_p + std_p * torch.randn_like(std_p)  # (B,z_dim)
+            z_rep = z_t.unsqueeze(1).expand(B, N_t, self.z_dim).reshape(B * N_t, self.z_dim)
+
+            dec_stats = self.dec(torch.cat([h_rep, z_rep, x_flat], dim=-1))
+            mu_y, logvar_y = torch.chunk(dec_stats, 2, dim=-1)  # (B*N_t, D_y)
+            logvar_y = logvar_y.clamp(min=math.log(1e-12), max=20.0)
+
             mu_y_arr.append(mu_y)
             logvar_y_arr.append(logvar_y)
-        mu_y_arr = torch.stack(mu_y_arr, dim=0)
-        logvar_y = torch.stack(logvar_y_arr, dim=0)
-        return mu_y_arr, logvar_y_arr
-        # return ys.mean(0), ys.var(0, unbiased=False)
+
+        return torch.stack(mu_y_arr, dim=0), torch.stack(logvar_y_arr, dim=0)
 
     @torch.no_grad()
-    def update_state(self, h_prev: torch.Tensor, x_t: torch.Tensor, y_t: torch.Tensor) -> torch.Tensor:
-        # deterministic filtering update (does NOT require posterior net)
-        e_t = self.phi_e(torch.cat([x_t, y_t], dim=-1))
-        h_t = self.gru(e_t, h_prev)
-        return h_t
+    def update_state(self, h_prev: torch.Tensor, x_t: torch.Tensor, y_t: torch.Tensor, K: int = 1) -> torch.Tensor:
+        """
+        Deterministic filtering update for h using pooled embeddings r_t = mean_i phi_e([x_{t,i},y_{t,i}]).
+        (K is ignored; kept only for interface symmetry.)
+        """
+        x_bnd = _ensure_BND(x_t)
+        y_bnd = _ensure_BND(y_t)
+        B, N_t, D_x = x_bnd.shape
+        _, _, D_y = y_bnd.shape
 
+        x_flat = x_bnd.reshape(B * N_t, D_x)
+        y_flat = y_bnd.reshape(B * N_t, D_y)
+
+        r_flat = self.phi_e(torch.cat([x_flat, y_flat], dim=-1))  # (B*N_t, e_dim)
+        r_bne = r_flat.reshape(B, N_t, self.e_dim)
+        r_t = _pool_mean_BD(r_bne)  # (B, e_dim)
+
+        return self.gru(r_t, h_prev)

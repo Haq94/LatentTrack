@@ -622,7 +622,7 @@ class Trainer:
             mu_samps_flat, logvar_samps_flat = model.predict(h_prev=h, x_t=x, K=K)  # (K, B*N_t, D_y)
             if mu_samps_flat.ndim != 3 or logvar_samps_flat.ndim != 3:
                 raise ValueError(
-                    f"VRNN.predict must return (K,B*N_t,D_y). Got mu {mu_samps_flat.shape}, logvar {logvar_samps_flat.shape}"
+                    f"model.predict must return (K,B*N_t,D_y). Got mu {mu_samps_flat.shape}, logvar {logvar_samps_flat.shape}"
                 )
             if mu_samps_flat.shape != logvar_samps_flat.shape:
                 raise ValueError(f"mu/logvar mismatch: {mu_samps_flat.shape} vs {logvar_samps_flat.shape}")
@@ -1006,25 +1006,28 @@ class Trainer:
     def train_dssm(self) -> TrainReturn:
         args = self.args
         device = args.device
-        _seed_all(args.seed)
+        seed = args.seed
+        _seed_all(seed)
+
+        save_path = args.save_path
+        if save_path is not None:
+            experiment = args.experiment
+            model_name = "DSSM"
+            save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
+        else:
+            save_folder = None
 
         x_seq, y_seq = self.materialize_stream()
         x_seq = x_seq.to(device)
         y_seq = y_seq.to(device)
         T = x_seq.shape[0]
 
-        model = DSSM(
-            x_dim=1,
-            y_dim=1,
-            h_dim=args.state_dim,
-            z_dim=args.z_dim,
-            e_dim=getattr(args, "dssm_embed_dim", 128),
-            hidden_dim=getattr(args, "dssm_mlp_dim", 128),
-        ).to(device)
+        model = DSSM(x_dim=1, y_dim=1, h_dim=args.state_dim, z_dim=args.z_dim).to(device)
         opt = torch.optim.Adam(model.parameters(), lr=args.lr)
 
         W = args.window
         S = args.stride
+        beta = float(getattr(args, "beta", 1.0))
 
         weighter = WindowWeighter(
             weighting=getattr(args, "weighting", "uniform"),
@@ -1033,14 +1036,14 @@ class Trainer:
             ema_alpha=getattr(args, "ema_alpha", 0.9),
         )
 
-        K_train = getattr(args, "K_elbo", getattr(args, "K", 1))
+        K_train = int(getattr(args, "K_elbo", getattr(args, "K", 1)))
 
         last_logs: Dict[str, float] = {}
         for ep in range(1, args.epochs + 1):
             model.train()
             weighter.reset()
 
-            logs: Dict[str, float] = {"nll": 0.0, "kl": 0.0, "elbo": 0.0}
+            logs: Dict[str, float] = {"nll": 0.0, "kl": 0.0, "loss": 0.0}
             n = 0
 
             for t in range(T):
@@ -1054,51 +1057,49 @@ class Trainer:
                 if L <= 0:
                     continue
 
-                # 1) recompute h_start by prefix pass (no grad)
+                # -------------------------------
+                # 1) recompute h_start (no grad)
+                # -------------------------------
                 with torch.no_grad():
                     h_prefix = model.init_state(batch_size=1, device=device)
                     for u in range(start):
                         x_u = x_seq[u : u + 1]
                         y_u = y_seq[u : u + 1]
-                        _, _, h_prefix = model.elbo_step(
-                            h_prev=h_prefix,
-                            x_t=x_u,
-                            y_t=y_u,
-                            beta=args.beta,
-                            K=K_train,
-                        )
+                        h_prefix = model.update_state(h_prev=h_prefix, x_t=x_u, y_t=y_u, K=1)
 
-                # 2) training pass over [start, end) with grad
+                # -------------------------------
+                # 2) training pass over window
+                # -------------------------------
                 h = h_prefix
-                elbos: List[torch.Tensor] = []
-                nlls_float: List[float] = []
+                losses_u: List[torch.Tensor] = []
+                nlls_u: List[float] = []
 
                 for u in range(start, end):
                     x_u = x_seq[u : u + 1]
                     y_u = y_seq[u : u + 1]
-                    elbo_u, stats_u, h = model.elbo_step(
+
+                    loss_u, stats_u, h = model.elbo_step(
                         h_prev=h,
                         x_t=x_u,
                         y_t=y_u,
-                        beta=args.beta,
+                        beta=beta,
                         K=K_train,
                     )
-                    elbos.append(elbo_u)
-                    nlls_float.append(float(stats_u.get("nll", 0.0)))
+                    losses_u.append(loss_u)
+                    nlls_u.append(float(stats_u.get("nll", 0.0)))
 
                     logs["nll"] += float(stats_u.get("nll", 0.0))
                     logs["kl"] += float(stats_u.get("kl", 0.0))
-                    logs["elbo"] += float(elbo_u.item())
+                    logs["loss"] += float(loss_u.item())
                     n += 1
 
-                nlls_t = torch.tensor(nlls_float, device=device, dtype=torch.float32)  # [L]
+                # weights from per-step nll (shape [L])
+                nlls_t = torch.as_tensor(nlls_u, device=device, dtype=torch.float32)
                 w = weighter.compute_weights(nlls_t.detach())
-                den = torch.clamp(w.sum(), min=1e-8)
-                w_norm = (w / den).to(device)
+                w = w / torch.clamp(w.sum(), min=1e-8)  # normalized weights
 
-                elbos_t = torch.stack(elbos, dim=0)  # [L]
-                total_elbo = (w_norm * elbos_t).sum()
-                loss = -total_elbo
+                losses_t = torch.stack(losses_u, dim=0)  # [L]
+                loss = (w * losses_t).sum()
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -1108,18 +1109,19 @@ class Trainer:
 
             for k in logs:
                 logs[k] /= max(1, n)
-            print(f"[DSSM][ep {ep}] ELBO {logs['elbo']:.4f} | NLL {logs['nll']:.4f} | KL {logs['kl']:.4f}")
+            print(f"[DSSM][ep {ep}] Loss {logs['loss']:.4f} | NLL {logs['nll']:.4f} | KL {logs['kl']:.4f}")
             last_logs = logs
 
-        if getattr(args, "save", False):
-            save_folder = Path(save_folder) 
+        if save_folder:
+            save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
-            ckpt_path = self._ckpt_path(save_folder, tag="final")
-            save_single(ckpt_path, model, opt, args=args, metrics=last_logs, epoch=args.epochs, extra={"model": "dssm"})
-            print(f"[DSSM] Saved checkpoint: {ckpt_path}")
+            model_path = save_folder.joinpath("model.pt")
+            save_single(model_path, model, opt, args=args, metrics=last_logs, epoch=args.epochs)
+            print(f"[DSSM] Saved checkpoint: {save_folder}")
 
-        test_metrics = self.eval_regression_stateful(model)
-        return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=ckpt_path)
+        test_metrics = self.eval_regression_stateful(model, save_folder=save_folder)
+        return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
+
 
     def train_vrnn(self) -> TrainReturn:
         args = self.args
@@ -1639,103 +1641,203 @@ class Trainer:
         test_metrics = self.eval_regression(model.base)
         return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=ckpt_path)
 
-    # -------------------- LatentTrack (ported from train_latenttrack.py) --------------------
+    # -------------------- LatentTrack --------------------
 
     def train_latenttrack(self) -> TrainReturn:
         args = self.args
         device = args.device
-        _seed_all(args.seed)
+        seed = args.seed
+        _seed_all(seed)
 
-        # dims (keep your current defaults, allow overrides if present)
-        x_dim, y_dim = getattr(args, "x_dim", 1), 1
-        s_dim = getattr(args, "lt_state_dim", 64)
-        z_dim = getattr(args, "lt_z_dim", getattr(args, "z_dim", 8))
-        enc_dim = getattr(args, "enc_dim", 32)
-        hidden_dim = getattr(args, "lt_hidden_dim", 64)
+        structured = bool(getattr(args, "structured", False))
+        save_path = getattr(args, "save_path", None)
+        if save_path is not None:
+            experiment = args.experiment
+            model_name = "LT"
+            save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
+            save_folder = save_folder + "_structured" if structured else save_folder + "_unstructured"
+        else:
+            save_folder = None
 
-        enc = Enc(x_dim=x_dim, y_dim=y_dim, enc_dim=enc_dim).to(device)
-        summ = GRUSummarizer(in_dim=enc_dim, hidden_dim=s_dim).to(device)
+        # --- stream: (T, N_t, Dx), (T, N_t, Dy) ---
+        x_seq, y_seq = self.materialize_stream()
+        x_seq = x_seq.to(device)
+        y_seq = y_seq.to(device)
+        T = x_seq.shape[0]
 
-        predictor = predictor_template(x_dim=x_dim, y_dim=y_dim, hidden_dim=hidden_dim)
+        x_dim = int(getattr(args, "x_dim", x_seq.shape[-1]))
+        y_dim = int(getattr(args, "y_dim", y_seq.shape[-1]))
+
+        enc_dim = int(getattr(args, "enc_dim", 32))
+        h_dim = int(getattr(args, "state_dim", 64))
+        z_dim = int(getattr(args, "z_dim", 8))
+
+        K_train = int(getattr(args, "K_train", getattr(args, "K", 1)))
+        beta = float(getattr(args, "beta", 1.0))
+        kl_mc = int(getattr(args, "kl_mc", 1))
+
+        predictor = predictor_template(
+            x_dim=x_dim,
+            y_dim=y_dim,
+            hidden_dim=int(getattr(args, "pred_hidden", 64)),
+        )
+        for p in predictor.parameters():
+            p.requires_grad_(False)
+        predictor.eval()
+        # do NOT .to(device)
+        # do NOT add to optimizer
+
+        # Build Enc + Summarizer explicitly (so you can also save them separately),
+        # but *inject* them into LT so LT's methods use the same modules.
+
+        # enc = Enc(x_dim=x_dim, y_dim=y_dim, enc_dim=enc_dim).to(device)
+        # summ = GRUSummarizer(in_dim=enc_dim, hidden_dim=h_dim).to(device)
+
         lt = LatentTrack(
-            s_dim=s_dim,
+            h_dim=h_dim,
             x_dim=x_dim,
             y_dim=y_dim,
             z_dim=z_dim,
-            K=args.K,
+            K=K_train,
+            hyper_hidden_dim=int(getattr(args, "hyper_hidden_dim", 128)),
+            enc_dim=enc_dim,
             predictor=predictor,
-            structured=args.structured,
-            kl_mc=args.kl_mc,
+            lt_head_only=bool(getattr(args, "lt_head_only", False)),
+            structured=structured,
+            kl_mc=kl_mc,
         ).to(device)
 
-        opt = torch.optim.Adam(list(enc.parameters()) + list(summ.parameters()) + list(lt.parameters()), lr=args.lr)
+        opt = torch.optim.Adam(lt.parameters(), lr=args.lr)
 
-        cfg = TrainerCfg(
-            epochs=args.epochs,
-            W=args.W,
-            S=args.S,
-            weighting=args.weighting,
-            recency_lambda=args.recency_lambda,
-            surprise_alpha=args.surprise_alpha,
-            ema_alpha=args.ema_alpha,
-            structured_kl=args.structured,
-            kl_mc=args.kl_mc,
-            beta=args.beta,
-            K=args.K,
-            grad_clip=args.grad_clip,
+        W = int(getattr(args, "window", 256))
+        S = int(getattr(args, "stride", 1))
+
+        weighter = WindowWeighter(
+            weighting=getattr(args, "weighting", "uniform"),
+            recency_lambda=getattr(args, "recency_lambda", 1.0),
+            surprise_alpha=getattr(args, "surprise_alpha", 1.0),
+            ema_alpha=getattr(args, "ema_alpha", 0.9),
         )
 
-        trainer = LatentTrackTrainer(lt, enc, summ, opt, cfg, device)
-        wrap_trainer_for_timing(trainer, steps_default=args.T)
-
-        last_logs: Optional[Dict[str, float]] = None
+        last_logs: Dict[str, float] = {}
         for ep in range(1, args.epochs + 1):
-            seed_ep = int(args.seed + (ep - 1))
-            stream_iter = iter(DataLoader(SyntheticE1(T=args.T, seed=seed_ep), batch_size=1, num_workers=0))
+            lt.train()
+            weighter.reset()
 
-            algo = getattr(args, "algo", "exact")
-            if algo == "exact":
-                logs = trainer.train_exact_window(stream_iter, steps=args.T)
-            elif algo == "chunk":
-                logs = trainer.train_chunk_stride(stream_iter, steps=args.T)
-            elif algo == "approx":
-                logs = trainer.train_approx_stride(stream_iter, steps=args.T)
-            else:
-                raise ValueError(f"Unknown algo: {algo}")
+            logs: Dict[str, float] = {"nll": 0.0, "kl": 0.0, "loss": 0.0}
+            n = 0
 
-            print(
-                f"[LT][ep {ep}] ELBO {logs['elbo']:.4f} | NLL {logs['nll']:.4f} | "
-                f"KL {logs['kl']:.4f} | sec {logs.get('train_sec', 0.0):.1f}"
-            )
+            for t in range(T):
+                end = t + 1
+                do_update = (end % S == 0) or (end == T)
+                if not do_update:
+                    continue
+
+                start = max(0, end - W)
+                L = end - start
+                if L <= 0:
+                    continue
+
+                # -------------------------------
+                # 1) recompute s_start (no grad)
+                # -------------------------------
+                with torch.no_grad():
+                    h_prefix = lt.summ.init_state(batch_size=1, device=device)  # (1,B,H)
+                    for u in range(start):
+                        x_u = _ensure_BND(x_seq[u : u + 1])  # (1,N,Dx)
+                        y_u = _ensure_BND(y_seq[u : u + 1])  # (1,N,Dy)
+                        h_prefix = lt.update_state(h_prefix, x_u, y_u)
+
+                # -------------------------------
+                # 2) training pass over window
+                # -------------------------------
+                h_prev = h_prefix
+                losses_u: List[torch.Tensor] = []
+                nlls_u: List[float] = []
+
+                for u in range(start, end):
+                    x_u = _ensure_BND(x_seq[u : u + 1])
+                    y_u = _ensure_BND(y_seq[u : u + 1])
+
+                    loss_u, stats_u, h_curr = lt.elbo_step(h_prev, x_u, y_u, beta=beta)
+
+                    losses_u.append(loss_u)
+                    nlls_u.append(float(stats_u.get("nll", 0.0)))
+
+                    logs["nll"] += float(stats_u.get("nll", 0.0))
+                    logs["kl"] += float(stats_u.get("kl", 0.0))
+                    logs["loss"] += float(loss_u.item())
+                    n += 1
+
+                    h_prev = h_curr
+
+                # weights from per-step nll (shape [L])
+                nlls_t = torch.as_tensor(nlls_u, device=device, dtype=torch.float32)
+                w = weighter.compute_weights(nlls_t.detach())
+                w = w / torch.clamp(w.sum(), min=1e-8)
+
+                losses_t = torch.stack(losses_u, dim=0)  # [L]
+                loss = (w * losses_t).sum()
+
+                # # DELETE =========================================================================
+                # print("pre enc w:",   next(lt.enc.parameters()).detach().view(-1)[0].item())
+                # print("pre summ w:",  next(lt.summ.parameters()).detach().view(-1)[0].item())
+                # print("pre hyper w:", next(lt.hyper.parameters()).detach().view(-1)[0].item())
+
+                # print("pre post w:",  next(lt.posterior.parameters()).detach().view(-1)[0].item())
+                # if structured:
+                #     print("pre trans w:", next(lt.transition.parameters()).detach().view(-1)[0].item())
+                # else:
+                #     print("pre prior w:", next(lt.prior.parameters()).detach().view(-1)[0].item())
+                # # =================================================================================
+
+                opt.zero_grad(set_to_none=True)
+
+                loss.backward()
+                if getattr(args, "grad_clip", 0.0) > 0:
+                    nn.utils.clip_grad_norm_(list(lt.parameters()), args.grad_clip,
+                    )
+                opt.step()
+
+                # # DELETE ======================================================================
+                # print("post enc w:",   next(lt.enc.parameters()).detach().view(-1)[0].item())
+                # print("post summ w:",  next(lt.summ.parameters()).detach().view(-1)[0].item())
+                # print("post hyper w:", next(lt.hyper.parameters()).detach().view(-1)[0].item())
+
+                # print("post post w:",  next(lt.posterior.parameters()).detach().view(-1)[0].item())
+                # if structured:
+                #     print("post trans w:", next(lt.transition.parameters()).detach().view(-1)[0].item())
+                # else:
+                #     print("post prior w:", next(lt.prior.parameters()).detach().view(-1)[0].item())
+                # # ==============================================================================
+
+            for k in logs:
+                logs[k] /= max(1, n)
+
+            print(f"[LT][ep {ep}] Loss {logs['loss']:.4f} | NLL {logs['nll']:.4f} | KL {logs['kl']:.4f}")
             last_logs = logs
 
-        ckpt_path: Optional[Path] = None
-        if getattr(args, "save", False):
-            run_dir = Path(args.save_dir) if getattr(args, "save_dir", "") else self._default_run_dir()
-            run_dir.mkdir(parents=True, exist_ok=True)
-            ckpt_path = self._ckpt_path(run_dir, tag="final")
-            save_lt_bundle(
-                ckpt_path,
-                lt=lt,
-                enc=enc,
-                summ=summ,
-                optimizer=opt,
-                args=args,
-                cfg=cfg,
-                metrics=last_logs,
-                epoch=args.epochs,
-                extra={"algo": getattr(args, "algo", "exact"), "structured": args.structured, "kl_mc": args.kl_mc},
+        if save_folder:
+            save_folder = Path(save_folder)
+            save_folder.mkdir(parents=True, exist_ok=True)
+            model_path = save_folder / "model.pt"
+            save_single(model_path, lt, opt, args=args,
+            metrics=last_logs, epoch=args.epochs,
+            extra={"model": "latenttrack", "structured": structured},
             )
-            print(f"[LT] Saved checkpoint: {ckpt_path}")
+            print(f"[LT] Saved model: {model_path}")
 
-        test_metrics = self.eval_latenttrack(lt, enc, summ)
+        # Stateful eval should handle LT directly (see patch below)
+        test_metrics = self.eval_regression_stateful(lt, save_folder=save_folder)
+
         return TrainReturn(
-            model={"lt": lt, "enc": enc, "summ": summ},
+            model=lt,
             optimizer=opt,
-            logs=last_logs or {},
+            logs=last_logs,
             test_metrics=test_metrics,
-            ckpt_path=ckpt_path,
+            ckpt_path=Path(save_folder) if save_folder else None,
         )
+
 
 if __name__ == "__main__":
     from types import SimpleNamespace
@@ -1747,7 +1849,7 @@ if __name__ == "__main__":
         return ret
 
     # Pick one:
-    model = "vrnn"  # "deep_ensemble" | "mc_dropout" | "dssm" | "vrnn" | "lt_unstruct" | "lt_struct" | "bbb"
+    model = "lt_unstruct"  # "deep_ensemble" | "mc_dropout" | "dssm" | "vrnn" | "lt_unstruct" | "lt_struct" | "bbb"
 
     COMMON = dict(
     experiment="smoke_test",
@@ -1781,7 +1883,7 @@ if __name__ == "__main__":
         run("mc_dropout", hidden=64, dropout_p=0.1)
 
     elif model == "dssm":
-        run("dssm", state_dim=64, z_dim=8, K_elbo=1, K_eval=1)
+        run("dssm", state_dim=64, z_dim=8)
 
     elif model == "vrnn":
         run("vrnn", state_dim=64, z_dim=8)
@@ -1790,8 +1892,6 @@ if __name__ == "__main__":
         run(
             "latenttrack",
             algo="exact",
-            K=5,
-            K_eval=5,
             structured=False,
             kl_mc=1,
             lt_state_dim=64,
@@ -1804,8 +1904,6 @@ if __name__ == "__main__":
         run(
             "latenttrack",
             algo="exact",
-            K=5,
-            K_eval=5,
             structured=True,
             kl_mc=1,
             lt_state_dim=64,

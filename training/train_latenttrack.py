@@ -111,7 +111,7 @@ def train_latenttrack(args):
 
     predictor = predictor_template(x_dim=x_dim, y_dim=y_dim, hidden_dim=hidden_dim)
     lt = LatentTrack(
-        s_dim=s_dim, x_dim=x_dim, y_dim=y_dim,
+        h_dim=s_dim, x_dim=x_dim, y_dim=y_dim,
         z_dim=z_dim, K=args.K,
         predictor=predictor,
         structured=args.structured,

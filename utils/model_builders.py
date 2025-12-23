@@ -60,7 +60,7 @@ def _build_lt(cfg: Dict[str, Any]) -> nn.Module:
     predictor = predictor_template(x_dim=x_dim, y_dim=y_dim, hidden_dim=lt_feat_dim)
 
     lt_core = LatentTrack(
-        s_dim=lt_state_dim,
+        h_dim=lt_state_dim,
         x_dim=x_dim,
         y_dim=y_dim,
         z_dim=lt_z_dim,
@@ -210,7 +210,7 @@ def build_models_from_cfg(cfg: Dict[str, Any]) -> Dict[str, nn.Module]:
     predictor = predictor_template(x_dim=x_dim, y_dim=y_dim, hidden_dim=cfg["lt_feat_dim"])
 
     lt_core = LatentTrack(
-        s_dim=cfg["lt_state_dim"],
+        h_dim=cfg["lt_state_dim"],
         x_dim=x_dim,
         y_dim=y_dim,
         z_dim=cfg["lt_z_dim"],

@@ -1,44 +1,52 @@
+# models/latenttrack.py
+
+from __future__ import annotations
+
+from typing import Dict, Tuple, Optional
 import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
 from models.hypernet import HyperNet
-from models.heads import GaussianHead, nll_gaussian
+from models.backbones.gru_summarizer import Enc, GRUSummarizer
 
-class PriorHead(nn.Module):
-    def __init__(self, s_dim, z_dim):
-        super().__init__()
-        self.net = nn.Linear(s_dim, 2 * z_dim)
-    def forward(self, s):
-        h = self.net(s.squeeze(0) if s.dim() == 3 else s)
-        mu, log_sigma = torch.chunk(h, 2, dim=-1)
-        return mu, log_sigma.clamp(-4, 3)
+# ------------------------------- helpers -------------------------------
 
-class PosteriorHead(nn.Module):
-    def __init__(self, s_dim, z_dim):
-        super().__init__()
-        self.net = nn.Linear(s_dim, 2 * z_dim)
-    def forward(self, s):
-        h = self.net(s.squeeze(0) if s.dim() == 3 else s)
-        mu, log_sigma = torch.chunk(h, 2, dim=-1)
-        return mu, log_sigma.clamp(-4, 3)
-    
-class TransitionHead(nn.Module):
-    def __init__(self, s_dim, z_dim):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(s_dim + z_dim, 2 * z_dim)
-        )
-    def forward(self, s, z_prev):
-        if s.dim() == 3: s = s.squeeze(0)
-        h = self.net(torch.cat([s, z_prev], dim=-1))
-        mu, log_sigma = torch.chunk(h, 2, dim=-1)
-        return mu, log_sigma.clamp(-4, 3)
+LOGVAR_CLAMP_MIN = -16
+LOGVAR_CLAMP_MAX = 12
 
-def _extract_linear_shapes_from_predictor(predictor, y_dim):
+def _ensure_BND(x: torch.Tensor) -> torch.Tensor:
+    """Make x shape (B, N, D). Accepts (B,D) or (B,N,D)."""
+    if x.ndim == 2:
+        return x.unsqueeze(1)
+    if x.ndim == 3:
+        return x
+    raise ValueError(f"Expected (B,D) or (B,N,D), got {tuple(x.shape)}")
+
+
+def nll_gaussian(y: torch.Tensor, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
+    """
+    Elementwise NLL terms for diagonal Gaussian parameterized by (mu, logvar).
+
+    Args:
+        y, mu, logvar: (..., D_y) where logvar = log(variance).
+
+    Returns:
+        nll_terms: (..., D_y); sum over last dim gives per-example NLL.
+    """
+    # clamp logvar for stability (avoid tiny/huge variances)
+    logvar = logvar.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)  # std ~ [exp(LOGVAR_CLAMP_MIN/2), exp(LOGVAR_CLAMP_MAX/2)]
+    var = torch.exp(logvar).clamp_min(1e-12)
+    return 0.5 * (math.log(2.0 * math.pi) + logvar + (y - mu) ** 2 / var)
+
+
+
+def _extract_linear_shapes_from_predictor(predictor: nn.Module, y_dim: int):
     """
     Return ordered list of (in_features, out_features) for ALL Linear layers.
-    Final layer must output 2*y_dim (mu, log_sigma).
+    Final layer must output 2*y_dim (mu, logvar).
     """
     if hasattr(predictor, "layer_shapes"):
         shapes = list(predictor.layer_shapes)
@@ -52,31 +60,96 @@ def _extract_linear_shapes_from_predictor(predictor, y_dim):
         raise ValueError(f"Final linear must output 2*y_dim={2*y_dim}, got {shapes[-1][1]}.")
     return shapes
 
+
+# ------------------------------- heads -------------------------------
+
+class PriorHead(nn.Module):
+    def __init__(self, h_dim: int, z_dim: int):
+        super().__init__()
+        self.net = nn.Linear(h_dim, 2 * z_dim)
+
+    def forward(self, h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        # accept (1,B,H) or (B,H)
+        if h.dim() == 3:
+            h = h.squeeze(0)
+        h = self.net(h)
+        mu, logvar = torch.chunk(h, 2, dim=-1)
+        return mu, logvar.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+
+
+class PosteriorHead(nn.Module):
+    def __init__(self, h_dim: int, z_dim: int):
+        super().__init__()
+        self.net = nn.Linear(h_dim, 2 * z_dim)
+
+    def forward(self, h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if h.dim() == 3:
+            h = h.squeeze(0)
+        h = self.net(h)
+        mu, logvar = torch.chunk(h, 2, dim=-1)
+        return mu, logvar.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+
+
+class TransitionHead(nn.Module):
+    def __init__(self, h_dim: int, z_dim: int):
+        super().__init__()
+        self.net = nn.Linear(h_dim + z_dim, 2 * z_dim)
+
+    def forward(self, h: torch.Tensor, z_prev: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if h.dim() == 3:
+            h = h.squeeze(0)
+        h = self.net(torch.cat([h, z_prev], dim=-1))
+        mu, logvar = torch.chunk(h, 2, dim=-1)
+        return mu, logvar.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+
+
+# ------------------------------- LatentTrack -------------------------------
+
 class LatentTrack(nn.Module):
     """
-    LatentTrack (LT-full by default):
-      - prior/posterior over z_t from s_{t-1}, s_t
-      - hypernet maps z_t -> ALL predictor weights/biases (full MLP)
-      - ELBO with MC over q(z_t | D_{1:t})
+    LatentTrack core:
+      - q(z_t | h_t) via PosteriorHead
+      - either:
+          (unstructured) p(z_t | h_{t-1}) via PriorHead
+          (structured)   p(z_t | z_{t-1}, h_{t-1}) via TransitionHead
+      - hypernet maps z_t -> predictor weights (LT-full by default)
+      - elbo_step supports N_t sets at each time t:
+          * state update done externally (you already have Enc + GRUSummarizer)
+          * reconstruction scored per-point (sum over points), as in VRNN
     """
-    def __init__(self, s_dim, x_dim, y_dim, z_dim=8, K=4, hyper_hidden_dim=32,
-                 backbone=None, predictor=None, lt_head_only=False, structured=False, kl_mc=1):
+
+    def __init__(self, h_dim, x_dim, y_dim, z_dim=8, K=4, hyper_hidden_dim=32, enc_dim=16,
+                 backbone=None, predictor=None, lt_head_only=False, structured=False, kl_mc=2,
+                 enc=None, summ=None):
         super().__init__()
-        self.z_dim, self.K, self.lt_head_only, self.structured = z_dim, K, lt_head_only, structured
-        self.backbone = backbone
-        self.posterior = PosteriorHead(s_dim, z_dim)
-        if structured:
-            self.kl_mc = kl_mc
-            self.transition = TransitionHead(s_dim, z_dim)
+        self.h_dim = int(h_dim)
+        self.x_dim = int(x_dim)
+        self.y_dim = int(y_dim)
+
+        self.z_dim = int(z_dim)
+        self.K = int(K)
+        self.lt_head_only = bool(lt_head_only)
+
+        self.structured = bool(structured)
+        self.kl_mc = int(kl_mc)
+
+        # Encoder and summarizer
+        self.enc = enc if enc is not None else Enc(x_dim=x_dim, y_dim=y_dim, enc_dim=enc_dim)
+        self.summ = summ if summ is not None else GRUSummarizer(in_dim=enc_dim, hidden_dim=h_dim)
+
+        # heads
+        self.posterior = PosteriorHead(h_dim, z_dim)
+
+        if self.structured:
+            self.transition = TransitionHead(h_dim, z_dim)
         else:
-            self.prior = PriorHead(s_dim, z_dim)
+            self.prior = PriorHead(h_dim, z_dim)
 
-        self.y_dim = y_dim
-        self.x_dim = x_dim
-
-        if lt_head_only:
-            # LT-head (kept for completeness)
-            assert predictor is not None, "LT-head requires a feature body as `predictor`."
+        # predictor parameterization
+        if self.lt_head_only:
+            # kept for completeness; requires a feature_body with .out_feat
+            if predictor is None:
+                raise ValueError("LT-head requires a feature body as `predictor`.")
             self.feature_body = predictor
             self.feat_dim = getattr(predictor, "out_feat", None)
             if self.feat_dim is None:
@@ -85,282 +158,305 @@ class LatentTrack(nn.Module):
             self.out_params = self.feat_dim * final_out + final_out
             self.layer_shapes = None
         else:
-            # LT-full
+            # LT-full: unpack and apply a meta-MLP matching `predictor`'s Linear layers
             if predictor is None:
-                raise ValueError("LT-full requires a predictor template to infer layer shapes.")
+                raise ValueError("LT-full requires a predictor template (nn.Sequential of Linears).")
             self.feature_body = None
             self.layer_shapes = _extract_linear_shapes_from_predictor(predictor, y_dim)
             self.out_params = sum(out_f * in_f + out_f for (in_f, out_f) in self.layer_shapes)
 
-        self.hyper = HyperNet(z_dim, self.out_params, hidden_dim=hyper_hidden_dim)
+        self.hyper = HyperNet(self.z_dim, self.out_params, hidden_dim=hyper_hidden_dim)
 
-    # ---- dists ----
-    def prior_dist(self, s_prev):
-        mu, log_sigma = self.prior(s_prev)
-        return torch.distributions.Normal(mu, torch.exp(log_sigma))
+    def init_state(self, batch_size: int, device: torch.device | str) -> torch.Tensor:
+        """
+        Initialize the recurrent state h_0.
+        Returns:
+            s0: (1, B, h_dim)
+        """
+        if self.summ is None:
+            raise RuntimeError("LatentTrack.init_state requires self.summ to be set.")
+        return self.summ.init_state(batch_size=batch_size, device=device)
 
-    def posterior_dist(self, s_curr):
-        mu, log_sigma = self.posterior(s_curr)
-        return torch.distributions.Normal(mu, torch.exp(log_sigma))
-    
-    def transition_dist(self, s_prev, z_prev):
-        mu, log_sigma = self.transition(s_prev, z_prev)
-        return torch.distributions.Normal(mu, torch.exp(log_sigma))
 
-    # ---- LT-head apply ----
-    def _apply_lt_head(self, x, theta_flat):
+    # ---- distributions ----
+
+    def prior_dist(self, h_prev: torch.Tensor) -> torch.distributions.Normal:
+        if self.structured:
+            raise RuntimeError("prior_dist called but model is structured=True (no prior head).")
+        mu, logvar = self.prior(h_prev)
+        logvar = logvar.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+        return torch.distributions.Normal(mu, torch.exp(0.5 * logvar))
+
+    def posterior_dist(self, h_curr: torch.Tensor) -> torch.distributions.Normal:
+        mu, logvar = self.posterior(h_curr)
+        logvar = logvar.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+        return torch.distributions.Normal(mu, torch.exp(0.5 * logvar))
+
+    def transition_dist(self, h_prev: torch.Tensor, z_prev: torch.Tensor) -> torch.distributions.Normal:
+        if not self.structured:
+            raise RuntimeError("transition_dist called but model is structured=False (no transition head).")
+        mu, logvar = self.transition(h_prev, z_prev)
+        logvar = logvar.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+        return torch.distributions.Normal(mu, torch.exp(0.5 * logvar))
+
+
+    # ---- apply LT-head ----
+
+    def _apply_lt_head(self, x: torch.Tensor, theta_flat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         B = x.shape[0]
-        feats = self.feature_body(x)                      # (B, feat_dim)
+        feats = self.feature_body(x)  # (B, feat_dim)
         final_out = 2 * self.y_dim
         p_w = self.feat_dim * final_out
         W = theta_flat[:, :p_w].view(B, final_out, self.feat_dim)
-        b = theta_flat[:, p_w:p_w + final_out]
-        logits = torch.einsum('boi,bi->bo', W, feats) + b
-        mu, log_sigma = torch.chunk(logits, 2, dim=-1)
-        return mu, log_sigma.clamp(-5, 2)
+        b = theta_flat[:, p_w : p_w + final_out]
+        logits = torch.einsum("boi,bi->bo", W, feats) + b
+        mu, logvar = torch.chunk(logits, 2, dim=-1)
+        return mu, logvar.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
 
-    # ---- LT-full unpack & apply ----
-    def _unpack_full(self, theta_flat):
-        """Unpack flat theta (B, P) -> [(W1,b1),...,(WL,bL)] with W:(B,out,in), b:(B,out)."""
+    # ---- apply LT-full ----
+
+    def _unpack_full(self, theta_flat: torch.Tensor):
         assert self.layer_shapes is not None, "LT-full requires layer_shapes."
         B, P = theta_flat.shape
         params, offset = [], 0
         for (in_f, out_f) in self.layer_shapes:
             w_n = out_f * in_f
-            W = theta_flat[:, offset:offset + w_n].view(B, out_f, in_f); offset += w_n
-            b = theta_flat[:, offset:offset + out_f];                    offset += out_f
+            W = theta_flat[:, offset : offset + w_n].view(B, out_f, in_f)
+            offset += w_n
+            b = theta_flat[:, offset : offset + out_f]
+            offset += out_f
             params.append((W, b))
         if offset != P:
             raise RuntimeError(f"Unpack mismatch: used {offset} of {P} parameters.")
         return params
 
-    def _apply_lt_full(self, x, theta_flat):
-        """Apply meta-MLP: ReLU between layers, last layer outputs [mu, log_sigma]."""
+    def _apply_lt_full(self, x: torch.Tensor, theta_flat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         params = self._unpack_full(theta_flat)
         h = x
         for i, (W, b) in enumerate(params):
-            h = torch.einsum('boi,bi->bo', W, h) + b  # per-sample Linear
+            h = torch.einsum("boi,bi->bo", W, h) + b
             if i < len(params) - 1:
                 h = F.relu(h)
-        mu, log_sigma = torch.chunk(h, 2, dim=-1)
-        return mu, log_sigma.clamp(-5, 2)
+        mu, logvar = torch.chunk(h, 2, dim=-1)
+        return mu, logvar.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
 
-    # ---- training step ----
-    def elbo_step(self, s_prev, s_curr, x_t, y_t, beta=1.0, structured=False):
-        q = self.posterior_dist(s_curr)      # q(z_t | D_{1:t})
+    # ---- structured KL helper ----
+
+    def expected_kl_to_transition(
+        self,
+        q_t: torch.distributions.Normal,
+        q_tm1: torch.distributions.Normal,
+        h_prev: torch.Tensor,
+        mc: int,
+    ) -> torch.Tensor:
+        """
+        E_{z_{t-1}~q_tm1} KL(q_t || p(.|z_{t-1}, h_prev)), scalar (mean over batch).
+        """
+        mc = int(mc)
+        if mc < 1:
+            raise ValueError(f"mc must be >=1, got {mc}")
+
+        kl_acc = torch.zeros((), device=h_prev.device, dtype=q_t.loc.dtype)
+        for _ in range(mc):
+            z_prev = q_tm1.rsample()  # (B, z_dim)
+            p_t = self.transition_dist(h_prev, z_prev)
+            kl_acc = kl_acc + torch.distributions.kl.kl_divergence(q_t, p_t).sum(-1).mean()
+        return kl_acc / float(mc)
+
+    # ---- training step (N_t-aware) ----
+
+    def elbo_step(self, h_prev, x_t, y_t, beta=1.0):
+        if self.enc is None or self.summ is None:
+            raise RuntimeError("LatentTrack.elbo_step requires self.enc and self.summ to be set.")
+        
+        structured = self.structured
+
+        # ---- grad-enabled pooled state update ----
+        if x_t.dim() == 2:
+            e_t = self.enc(x_t, y_t)                            # (B, 1, E)
+            h_curr = self.summ(h_prev, e_t)                     # (1, B, H)
+        elif x_t.dim() == 3:
+            B, N, Dx = x_t.shape
+            Dy = y_t.shape[-1]
+            x_flat_enc = x_t.reshape(B * N, Dx)
+            y_flat_enc = y_t.reshape(B * N, Dy)
+
+            e_flat = self.enc(x_flat_enc, y_flat_enc)           # (B*N, 1, E)
+            e_flat = e_flat.squeeze(1)                          # (B*N, E)
+            e_pool = e_flat.reshape(B, N, -1).mean(dim=1)       # (B, E)
+            e_t = e_pool.unsqueeze(1)                           # (B, 1, E)
+
+            h_curr = self.summ(h_prev, e_t)                     # (1, B, H)
+        else:
+            raise ValueError(f"x_t must be (B,D) or (B,N,D). Got {tuple(x_t.shape)}")
+
+        # ---- posterior/prior ----
+        q = self.posterior_dist(h_curr)                         # q(z_t | D_{1:t})
         if structured:
             kl_mc = self.kl_mc
-            qm1 = self.posterior_dist(s_prev)     # q(z_{t-1} | D_{1:t-1})
+            qm1 = self.posterior_dist(h_prev)                   # q(z_{t-1} | D_{1:t-1})
         else:
-            p = self.prior_dist(s_prev)      # p(z_t | D_{1:t-1})
+            p = self.prior_dist(h_prev)                         # p(z_t | D_{1:t-1})
 
+        # ---- handle (B,N,*) by flattening for likelihood, but keep z at (B,*) ----
+        if x_t.dim() == 3:
+            B, N, Dx = x_t.shape
+            x_flat = x_t.reshape(B * N, Dx)
+            y_flat = y_t.reshape(B * N, y_t.shape[-1])
+        else:
+            B = x_t.shape[0]
+            N = 1
+            x_flat = x_t
+            y_flat = y_t
+
+        # ---- MC estimate of E_q [ -log p(y|x,z) ] ----
         K = self.K
         nll_sum = 0.0
         for _ in range(K):
             z = q.rsample()                  # (B, z_dim)
             theta = self.hyper(z)            # (B, out_params)
+
+            # expand theta across N if we had set-valued observations
+            if N > 1:
+                theta = theta.repeat_interleave(N, dim=0)   # (B*N, out_params)
+
             if self.lt_head_only:
-                mu, log_sigma = self._apply_lt_head(x_t, theta)
+                mu, logvar = self._apply_lt_head(x_flat, theta)
             else:
-                mu, log_sigma = self._apply_lt_full(x_t, theta)
-            nll_sum = nll_sum + nll_gaussian(y_t, mu, log_sigma)
+                mu, logvar = self._apply_lt_full(x_flat, theta)
+
+            nll_terms = nll_gaussian(y_flat, mu, logvar)          # (B*N, D_y)
+            nll_k = nll_terms.sum(dim=-1).view(B, N).sum(dim=-1).mean()  # scalar (sum over points, mean over batch)
+            nll_sum = nll_sum + nll_k
 
         E_nll = nll_sum / K
         if structured:
-            kl = self.expected_kl_to_transition(q=q, qm1=qm1, s_prev=s_prev, mc=kl_mc)
+            kl = self.expected_kl_to_transition(q_t=q, q_tm1=qm1, h_prev=h_prev, mc=kl_mc)
         else:
             kl = torch.distributions.kl.kl_divergence(q, p).sum(-1).mean()
-        elbo = -(E_nll + beta * kl)
-        stats = {"nll": float(E_nll.detach()), "kl": float(kl.detach()), "elbo": float(elbo.detach())}
-        return elbo, stats
 
-    # ---- helper: expected KL to transition p(z_t | z_{t-1}, s_{t-1}) ----
-    def expected_kl_to_transition(self, q, qm1, s_prev, mc: int):
-        """
-        E_{z_{t-1} ~ q_tm1}[ KL( q_t || p(· | z_{t-1}, s_prev) ) ]
-        q:     Normal(...), posterior at t  = q(z_t | s_t)
-        qm1:   Normal(...), posterior at t-1= q(z_{t-1} | s_{t-1})
-        s_prev: [B, s_dim]
-        mc:    # of z_{t-1} samples for the expectation
-        """
-        kl_acc = torch.zeros((), device=s_prev.device, dtype=q.loc.dtype)
-        for _ in range(mc):
-            z_prev = qm1.rsample()                      # [B, z_dim]
-            p_t    = self.transition_dist(s_prev, z_prev) # Normal over z_t
-            # KL is per-dimension; sum over z-dim, mean over batch
-            kl_acc = kl_acc + torch.distributions.kl.kl_divergence(q, p_t).sum(-1).mean()
-        return kl_acc / mc
+        loss = E_nll + beta * kl
+        stats = {"nll": float(E_nll.detach()), "kl": float(kl.detach()), "loss": float(loss.detach())}
+        return loss, stats, h_curr
 
+    # ---- prediction ----
 
-    # ---- deployment ----
     @torch.no_grad()
-    def predict_mixture(self, s_prev, x_t, *, use_structured_if_available=True, K=None, mc=None):
+    def predict(
+        self,
+        h_prev: torch.Tensor,
+        x_t: torch.Tensor,
+        K: Optional[int] = None,
+        mc: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
-        Predictive mean/var via prior sampling.
-        - If a marginal prior head exists (self.prior) and use_structured_if_available=False,
-        use p(z_t | s_{t-1}) (fast path).
-        - Otherwise (structured mode), approximate the CK mixture by sampling
-        z_{t-1} ~ q(z_{t-1} | s_{t-1}) and pushing through the transition.
+        Returns a *mixture* sample set:
+        mu      : (K, Bflat, D_y)
+        logvar  : (K, Bflat, D_y)
 
-        Args:
-            s_prev:   [B, s_dim]
-            x_t:      [B, x_dim]
-            use_structured_if_available: prefer transition-based predictive when possible
-            K:        number of z_t samples for mixture (defaults to self.K)
-            mc:       number of z_{t-1} samples for structured predictive (defaults to self.K)
+        where Bflat = B*N_t if x_t is (B,N_t,Dx), else B if x_t is (B,Dx).
         """
-        K  = K  or self.K
-        mc = mc or self.K
-        B  = s_prev.shape[0]
+        K = int(self.K if K is None else K)
+        mc = int(self.kl_mc if mc is None else mc)
 
-        mus, vars_ = [], []
+        x_bnd = _ensure_BND(x_t)
+        B, N_t, D_x = x_bnd.shape
+        x_flat = x_bnd.reshape(B * N_t, D_x)
 
-        # Branch 1: fast marginal prior if available and allowed
-        if hasattr(self, "prior") and (not use_structured_if_available):
-            p = self.prior_dist(s_prev)  # p(z_t | s_{t-1})
-            # Vectorized sampling: [K,B,z]
-            z = p.sample((K,))
-            z = z.reshape(K*B, -1)
-            theta = self.hyper(z)  # [K*B, out_params]
-            # Apply predictor head/full in a vectorized way
-            if self.lt_head_only:
-                mu, log_sigma = self._apply_lt_head(x_t.repeat(K, 1), theta)
-            else:
-                mu, log_sigma = self._apply_lt_full(x_t.repeat(K, 1), theta)
-            mu = mu.view(K, B, -1)
-            var = (2.0 * log_sigma).exp().view(K, B, -1)
+        # Decide whether to use structured predictive
+        structured = bool(self.structured)
 
-        else:
-            # Branch 2: structured predictive (CK mixture via transition)
-            # q(z_{t-1} | s_{t-1}); detach is irrelevant under no_grad(), but mirrors training
-            q_tm1 = self.posterior_dist(s_prev)
-            # Sample Mc different z_{t-1}; for each, one z_t via transition (or do K each if you prefer)
-            # Here we do K total z_t by pairing each z_prev with one z_t until we reach K
-            z_prev = q_tm1.sample((mc,))           # [Mc,B,z]
-            # If you want exactly K, tile or trim:
-            if mc < K:
-                reps = (K + mc - 1) // mc
-                z_prev = z_prev.repeat(reps, 1, 1) # [>=K,B,z]
-            z_prev = z_prev[:K]                     # [K,B,z]
+        if structured:
+            if not hasattr(self, "transition"):
+                raise RuntimeError("LatentTrack is structured=True but has no transition head.")
 
-            # Now transition to z_t
-            mu_list, var_list = [], []
+        if (not structured):
+            # Branch 1: unstructured predictive via prior p(z_t|h_{t-1})
+            # sample K z_t, apply theta to all points
+            p = self.prior_dist(h_prev)
+            # p returns Normal over (B,z); sample -> (K,B,z)
+            z = p.sample((K,))  # (K,B,z)
+
+            mu_list, logvar_list = [], []
             for k in range(K):
-                p_t = self.transition_dist(s_prev, z_prev[k])  # p(z_t | z_{t-1}^{(k)}, s_{t-1})
-                z_t = p_t.sample()                             # [B,z]
-                theta = self.hyper(z_t)
+                theta = self.hyper(z[k])  # (B,P)
+                theta_rep = theta.unsqueeze(1).expand(B, N_t, theta.shape[-1]).reshape(B * N_t, theta.shape[-1])
+
                 if self.lt_head_only:
-                    mu_k, log_sigma_k = self._apply_lt_head(x_t, theta)
+                    mu_k, logvar_k = self._apply_lt_head(x_flat, theta_rep)
                 else:
-                    mu_k, log_sigma_k = self._apply_lt_full(x_t, theta)
+                    mu_k, logvar_k = self._apply_lt_full(x_flat, theta_rep)
+
                 mu_list.append(mu_k)
-                var_list.append((2.0 * log_sigma_k).exp())
-            mu = torch.stack(mu_list, dim=0)   # [K,B,y]
-            var = torch.stack(var_list, dim=0) # [K,B,y]
+                logvar_list.append(logvar_k.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX))
 
-            return mu, var
+            mu = torch.stack(mu_list, dim=0)   # (K, B*N, Dy)
+            logvar = torch.stack(logvar_list, dim=0) # (K, B*N, Dy)
+            return mu, logvar
 
-        # # Mixture-of-Gaussians predictive moments
-        # mean = mu.mean(0)                               # [B,y]
-        # var  = var.mean(0) + mu.var(0, unbiased=False)  # [B,y]
-        # return mean, var
+        # Branch 2: structured predictive (mixture via transition + q(z_{t-1}|s_{t-1}))
+        q_tm1 = self.posterior_dist(h_prev)
+        z_prev = q_tm1.rsample((mc,))  # (mc,B,z)
 
+        # NOTE: CHECK THIS
+        if mc < K:
+            reps = (K + mc - 1) // mc
+            z_prev = z_prev.repeat(reps, 1, 1)
+        z_prev = z_prev[:K]  # (K,B,z)
 
-# ---------- __main__: regression script ----------
-if __name__ == "__main__":
-    # Imports
-    from data.synthetic_e1 import SyntheticE1
-    from models.hypernet import HyperNet
-    from models.backbones.gru_summarizer import GRUSummarizer, Enc
-    from torch.utils.data import DataLoader
-    # Config
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    x_dim, y_dim, s_dim = 1, 1, 64
-    z_dim, K = 8, 4
-    enc_dim = 32
-    T = 12000
-    epochs = 1
-    lr = 2e-3
-    grad_clip = 1.0
+        mu_list, logvar_list = [], []
+        for k in range(K):
+            p_t = self.transition_dist(h_prev, z_prev[k])   # Normal over z_t
+            z_t = p_t.rsample()                             # (B,z)
+            theta = self.hyper(z_t)                         # (B,P)
+            theta_rep = theta.unsqueeze(1).expand(B, N_t, theta.shape[-1]).reshape(B * N_t, theta.shape[-1])
 
-    torch.manual_seed(0)
+            if self.lt_head_only:
+                mu_k, logvar_k = self._apply_lt_head(x_flat, theta_rep)
+            else:
+                mu_k, logvar_k = self._apply_lt_full(x_flat, theta_rep)
 
-    # Data (batch_size=1 to keep a clean causal state)
-    ds = SyntheticE1(T=T, seed=0)
-    loader = DataLoader(ds, batch_size=1, num_workers=0)
+            mu_list.append(mu_k)
+            logvar_list.append(logvar_k)
 
-    # Encoder + Summarizer
-    enc = Enc(x_dim=x_dim, y_dim=y_dim, enc_dim=enc_dim).to(device)
-    summ = GRUSummarizer(in_dim=enc_dim, hidden_dim=s_dim).to(device)
+        mu = torch.stack(mu_list, dim=0)    # (K,B*N,Dy)
+        logvar = torch.stack(logvar_list, dim=0)  # (K,B*N,Dy)
+        return mu, logvar
 
-    # Predictor template for LT-full (end with 2*y outputs)
-    predictor_template = nn.Sequential(
-        nn.Linear(x_dim, 64), nn.ReLU(),
-        nn.Linear(64, 64),    nn.ReLU(),
-        nn.Linear(64, 2 * y_dim)
-    )
+    @torch.no_grad()
+    def update_state(self, h_prev, x_t: torch.Tensor, y_t: torch.Tensor, K: int = 1) -> torch.Tensor:
+        """
+        Update recurrent state using (x_t, y_t).
+        Supports:
+        x_t: (B, Dx)   or (B, N, Dx)
+        y_t: (B, Dy)   or (B, N, Dy)
+        Returns:
+        h_curr: (1, B, H)
+        (K is ignored; kept only for interface symmetry.)
+        """
+        if self.enc is None or self.summ is None:
+            raise RuntimeError("LatentTrack.update_state requires self.enc and self.summ to be set.")
 
-    # LatentTrack
-    lt = LatentTrack(s_dim=s_dim, x_dim=x_dim, y_dim=y_dim,
-                     z_dim=z_dim, K=K, predictor=predictor_template).to(device)
+        if x_t.dim() == 2:
+            # Enc returns (B, 1, E)
+            e_t = self.enc(x_t, y_t)                 # (B, 1, E)
+            h_curr = self.summ(h_prev, e_t)          # (1, B, H)
+            return h_curr
 
-    # Optimizer (train amortized inference + hypernet + heads)
-    opt = torch.optim.Adam(list(enc.parameters()) +
-                           list(summ.parameters()) +
-                           list(lt.parameters()), lr=lr)
+        if x_t.dim() != 3:
+            raise ValueError(f"x_t must be (B,D) or (B,N,D). Got {tuple(x_t.shape)}")
 
-    # Training loop (online, single-step ELBO; detach state to avoid unbounded graphs)
-    for epoch in range(1, epochs + 1):
-        lt.train(); enc.train(); summ.train()
-        s_prev = None
-        running = {"nll": 0.0, "kl": 0.0, "elbo": 0.0}
-        steps = 0
+        B, N, Dx = x_t.shape
+        Dy = y_t.shape[-1]
 
-        for x, y, t in loader:
-            x, y = x.to(device), y.to(device)
-            # amortized posterior update using (x_t, y_t)
-            e_t = enc(x, y)                # (B=1, 1, enc_dim)
-            s_curr = summ(s_prev, e_t)     # (1, B=1, s_dim)
+        x_flat = x_t.reshape(B * N, Dx)
+        y_flat = y_t.reshape(B * N, Dy)
 
-            elbo, stats = lt.elbo_step(
-                s_prev = (s_prev.detach() if s_prev is not None else summ.init_state(1, device=device)),
-                s_curr = s_curr,
-                x_t = x,
-                y_t = y,
-                beta = 1.0
-            )
+        e_flat = self.enc(x_flat, y_flat)               # (B*N, 1, E)
+        e_flat = e_flat.squeeze(1)                      # (B*N, E)
+        e_pool = e_flat.reshape(B, N, -1).mean(dim=1)   # (B, E)
 
-            opt.zero_grad()
-            (-elbo).backward()             # maximize ELBO
-            nn.utils.clip_grad_norm_(list(enc.parameters()) + list(summ.parameters()) + list(lt.parameters()), grad_clip)
-            opt.step()
+        e_t = e_pool.unsqueeze(1)                       # (B, 1, E)
+        h_curr = self.summ(h_prev, e_t)                 # (1, B, H)
+        return h_curr
 
-            # advance state (stop gradients through time)
-            s_prev = s_curr.detach()
-
-            # log
-            for k in running: running[k] += stats[k]
-            steps += 1
-            if steps % 500 == 0:
-                print(f"[epoch {epoch} step {steps}] "
-                      f"ELBO {running['elbo']/steps:.4f} | NLL {running['nll']/steps:.4f} | KL {running['kl']/steps:.4f}")
-
-        print(f"[epoch {epoch} done] "
-              f"ELBO {running['elbo']/steps:.4f} | NLL {running['nll']/steps:.4f} | KL {running['kl']/steps:.4f}")
-
-    # Quick predictive sanity on a fresh stream
-    lt.eval(); enc.eval(); summ.eval()
-    test_loader = DataLoader(SyntheticE1(T=1000, seed=123), batch_size=1, num_workers=0)
-    s_prev = None
-    mse_sum = 0.0; n = 0
-    with torch.no_grad():
-        for x, y, t in test_loader:
-            x, y = x.to(device), y.to(device)
-            # use prior for deployment
-            if s_prev is None: s_prev = summ.init_state(1, device=device)
-            mean, var = lt.predict_mixture(s_prev, x)
-            mse_sum += F.mse_loss(mean, y).item()
-            # roll state using (x,y) to keep the filter warm
-            s_prev = summ(s_prev, enc(x, y))
-            n += 1
-    print(f"[test] MSE: {mse_sum / max(1,n):.4f}")
