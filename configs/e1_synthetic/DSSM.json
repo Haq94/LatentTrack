@@ -3,5 +3,6 @@
   "state_dim": 32,
   "z_dim": 8,
   "embed_dim": 70,
-  "mlp_dim": 55
+  "mlp_dim": 60,
+  "post_hidden_dim": 8
 }

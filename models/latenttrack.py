@@ -118,8 +118,8 @@ class LatentTrack(nn.Module):
           * reconstruction scored per-point (sum over points), as in VRNN
     """
 
-    def __init__(self, h_dim, x_dim, y_dim, z_dim=8, K=4, hyper_hidden_dim=32, enc_dim=16,
-                 backbone=None, predictor=None, lt_head_only=False, structured=False, kl_mc=2,
+    def __init__(self, h_dim, x_dim, y_dim, z_dim=8, hyper_hidden_dim=32, enc_dim=16,
+                 kl_mc=1, backbone=None, predictor=None, lt_head_only=False, structured=False,
                  enc=None, summ=None):
         super().__init__()
         self.h_dim = int(h_dim)
@@ -127,7 +127,7 @@ class LatentTrack(nn.Module):
         self.y_dim = int(y_dim)
 
         self.z_dim = int(z_dim)
-        self.K = int(K)
+        # self.K = int(K)
         self.lt_head_only = bool(lt_head_only)
 
         self.structured = bool(structured)
@@ -265,7 +265,7 @@ class LatentTrack(nn.Module):
 
     # ---- training step (N_t-aware) ----
 
-    def elbo_step(self, h_prev, x_t, y_t, beta=1.0):
+    def elbo_step(self, h_prev, x_t, y_t, beta=1.0, K=1):
         if self.enc is None or self.summ is None:
             raise RuntimeError("LatentTrack.elbo_step requires self.enc and self.summ to be set.")
         
@@ -310,7 +310,6 @@ class LatentTrack(nn.Module):
             y_flat = y_t
 
         # ---- MC estimate of E_q [ -log p(y|x,z) ] ----
-        K = self.K
         nll_sum = 0.0
         for _ in range(K):
             z = q.rsample()                  # (B, z_dim)
@@ -346,8 +345,7 @@ class LatentTrack(nn.Module):
         self,
         h_prev: torch.Tensor,
         x_t: torch.Tensor,
-        K: Optional[int] = None,
-        mc: Optional[int] = None,
+        K: int = 1,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Returns a *mixture* sample set:
@@ -356,8 +354,6 @@ class LatentTrack(nn.Module):
 
         where Bflat = B*N_t if x_t is (B,N_t,Dx), else B if x_t is (B,Dx).
         """
-        K = int(self.K if K is None else K)
-        mc = int(self.kl_mc if mc is None else mc)
 
         x_bnd = _ensure_BND(x_t)
         B, N_t, D_x = x_bnd.shape
@@ -396,13 +392,13 @@ class LatentTrack(nn.Module):
 
         # Branch 2: structured predictive (mixture via transition + q(z_{t-1}|s_{t-1}))
         q_tm1 = self.posterior_dist(h_prev)
-        z_prev = q_tm1.rsample((mc,))  # (mc,B,z)
+        z_prev = q_tm1.rsample((K,))  # (K,B,z)
 
-        # NOTE: CHECK THIS
-        if mc < K:
-            reps = (K + mc - 1) // mc
-            z_prev = z_prev.repeat(reps, 1, 1)
-        z_prev = z_prev[:K]  # (K,B,z)
+        # # NOTE: CHECK THIS
+        # if mc < K:
+        #     reps = (K + mc - 1) // mc
+        #     z_prev = z_prev.repeat(reps, 1, 1)
+        # z_prev = z_prev[:K]  # (K,B,z)
 
         mu_list, logvar_list = [], []
         for k in range(K):

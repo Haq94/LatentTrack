@@ -3,5 +3,5 @@
   "state_dim": 32,
   "z_dim": 8,
   "latent_dim": 24,
-  "hidden_dim": 128
+  "hidden_dim": 85
 }

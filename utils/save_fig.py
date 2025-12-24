@@ -1,11 +1,17 @@
-# utils/save_fig.py
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Optional, Tuple, Union, Dict
+import os
+# --- MUST be set before importing pyplot (prevents Qt/debugpy backend issues) ---
+os.environ.setdefault("MPLBACKEND", "Agg")
 
 import matplotlib as mpl
+mpl.use("Agg", force=True)
+
 import matplotlib.pyplot as plt
+import numpy as np
+from pathlib import Path
+from typing import Optional, Tuple, Dict
+
 
 
 # --- Consistent model color scheme (use everywhere) ---

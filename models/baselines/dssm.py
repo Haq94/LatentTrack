@@ -64,6 +64,7 @@ class DSSM(nn.Module):
         z_dim: int = 16,
         e_dim: int = 128,
         hidden_dim: int = 128,
+        post_hidden_dim: int = 12,
     ):
         super().__init__()
         self.x_dim = int(x_dim)
@@ -72,6 +73,7 @@ class DSSM(nn.Module):
         self.z_dim = int(z_dim)
         self.e_dim = int(e_dim)
         self.hidden_dim = int(hidden_dim)
+        self.post_hidden_dim = int(post_hidden_dim)
 
         # per-point embedding r_{t,i} = phi_e([x_{t,i}, y_{t,i}])
         self.phi_e = nn.Sequential(
@@ -93,9 +95,9 @@ class DSSM(nn.Module):
 
         # posterior q(z_t | h_{t-1}, r_t)
         self.post_net = nn.Sequential(
-            nn.Linear(self.h_dim + self.e_dim, self.hidden_dim),
+            nn.Linear(self.h_dim + self.e_dim, self.post_hidden_dim),
             nn.ReLU(),
-            nn.Linear(self.hidden_dim, 2 * self.z_dim),
+            nn.Linear(self.post_hidden_dim, 2 * self.z_dim),
         )
 
         # decoder p(y_{t,i} | h_t, z_t, x_{t,i})

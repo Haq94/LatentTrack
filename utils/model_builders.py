@@ -43,7 +43,6 @@ def _build_lt(cfg: Dict[str, Any]) -> nn.Module:
     state_dim = int(cfg["state_dim"])
     pred_hidden = int(cfg["pred_hidden"])
     z_dim = int(cfg["z_dim"])
-    K = int(cfg.get("K", cfg.get("K_train", 1)))
     hyper_hidden_dim = int(cfg["hyper_hidden_dim"])
     head_only = bool(cfg.get("lt_head_only", False))
     kl_mc = int(cfg.get("kl_mc", 1)) if structured else None
@@ -55,7 +54,6 @@ def _build_lt(cfg: Dict[str, Any]) -> nn.Module:
         x_dim=x_dim,
         y_dim=y_dim,
         z_dim=z_dim,
-        K=K,
         hyper_hidden_dim=hyper_hidden_dim,
         enc_dim=enc_dim,
         predictor=predictor,
@@ -76,6 +74,7 @@ def _build_dssm(cfg: Dict[str, Any]) -> nn.Module:
         z_dim=int(cfg["z_dim"]),
         e_dim=int(cfg["embed_dim"]),
         hidden_dim=int(cfg["mlp_dim"]),
+        post_hidden_dim=int(cfg["post_hidden_dim"])
     )
 
 

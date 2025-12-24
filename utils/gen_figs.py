@@ -1,14 +1,111 @@
-# utils/gen_figs.py
+# utils/gen_figs.py 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Dict, List
 
 import numpy as np
+
+# --- MUST be set before importing pyplot (prevents Qt/debugpy backend issues) ---
+os.environ.setdefault("MPLBACKEND", "Agg")
+
+import matplotlib as mpl
+mpl.use("Agg", force=True)
+
 import matplotlib.pyplot as plt
 
 from utils.save_fig import set_paper_style, save_fig, icml_figsize, MODEL_COLORS
+
+
+# ============================================================
+# Loss Curve Diagnostic
+# ============================================================
+
+def save_update_loss_curve(
+    save_folder: Path,
+    trace: Dict[str, List[float]],
+    *,
+    fname_stem: str = "loss_curve",
+    title: str = "Training diagnostics (per update)",
+) -> None:
+    """
+    Saves:
+      - <fname_stem>.npz  (arrays)
+      - <fname_stem>.png  (plot)
+      - <fname_stem>.pdf  (plot)
+
+    Expected keys in `trace` (lists of floats, all same length ideally):
+      - "loss"  (optional but recommended)
+      - "nll"   (optional)
+      - "kl"    (optional)
+      - "elbo"  (optional)
+      - "step"  (optional) custom x-axis
+    """
+    save_folder = Path(save_folder)
+    save_folder.mkdir(parents=True, exist_ok=True)
+
+    # ---- coerce to numpy (1D float arrays) ----
+    out_np: Dict[str, np.ndarray] = {}
+    for k, v in (trace or {}).items():
+        if v is None:
+            continue
+        arr = np.asarray(v, dtype=np.float32).reshape(-1)
+        out_np[k] = arr
+
+    # Always save the raw arrays (even if empty)
+    npz_path = save_folder / f"{fname_stem}.npz"
+    np.savez_compressed(npz_path, **out_np)
+
+    # ---- decide which series to plot ----
+    series_keys = ["loss", "nll", "kl", "elbo"]
+    present = [k for k in series_keys if k in out_np and out_np[k].size > 0]
+
+    # Nothing to plot -> just return after saving npz
+    if len(present) == 0:
+        print(f"[diag] saved {npz_path.name} (no non-empty series to plot) in {save_folder}")
+        return
+
+    # ---- choose x-axis length robustly ----
+    if "step" in out_np and out_np["step"].size > 0:
+        x = out_np["step"].astype(np.int64).reshape(-1)
+        xlab = "update_step"
+    else:
+        # infer length from the first available series (not from loss!)
+        L = int(out_np[present[0]].size)
+        x = np.arange(L, dtype=np.int64)
+        xlab = "update_idx"
+
+    # ---- make all plotted series the same length to avoid crashes ----
+    lengths = [x.size] + [out_np[k].size for k in present]
+    Lmin = int(min(lengths))
+    if Lmin <= 0:
+        print(f"[diag] saved {npz_path.name} (empty after alignment) in {save_folder}")
+        return
+
+    x = x[:Lmin]
+    for k in present:
+        out_np[k] = out_np[k][:Lmin]
+
+    # ---- plot ----
+    plt.figure(figsize=(7.0, 4.0))
+    for k in present:
+        plt.plot(x, out_np[k], label=k)
+
+    plt.xlabel(xlab)
+    plt.ylabel("value")
+    plt.title(title)
+    plt.legend()
+    plt.tight_layout()
+
+    png_path = save_folder / f"{fname_stem}.png"
+    pdf_path = save_folder / f"{fname_stem}.pdf"
+    plt.savefig(png_path, dpi=200)
+    plt.savefig(pdf_path)
+    plt.close()
+
+    print(f"[diag] saved {npz_path.name}, {png_path.name}, {pdf_path.name} in {save_folder}")
+
 
 
 # ============================================================

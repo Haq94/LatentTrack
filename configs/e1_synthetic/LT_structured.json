@@ -6,6 +6,6 @@
   "pred_hidden": 16,
   "z_dim": 8,
   "lt_head_only": false,
-  "hyper_hidden_dim": 38,
+  "hyper_hidden_dim": 36,
   "kl_mc": 3
 }

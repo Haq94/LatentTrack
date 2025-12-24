@@ -1,4 +1,4 @@
-# training\trainer.py
+# training/trainer.py
 """
 Refactor of `training/train_baselines.py` and `training/train_latenttrack.py` into a
 single, importable Trainer class.
@@ -17,6 +17,13 @@ pooling/flattening adapters without rewriting everything again.
 from __future__ import annotations
 
 import os
+
+# --- MUST be set before importing torch/numpy/matplotlib ---
+os.environ.setdefault("MPLBACKEND", "Agg")             # avoid Qt backend
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")  # avoid OMP Error #15 hard-exit
+os.environ.setdefault("OMP_NUM_THREADS", "1")          # optional
+os.environ.setdefault("MKL_NUM_THREADS", "1")          # optional
+
 import json
 import numpy as np
 import torch
@@ -28,10 +35,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from types import SimpleNamespace
 
-import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
+
 
 # -------------------- Models / data (same imports as the scripts) --------------------
 
@@ -52,6 +59,21 @@ from utils.weights import WindowWeighter
 from utils.config_loader import load_common, load_model, load_all_models
 from utils.gen_config import make_common, make_bbb, make_mcdo, make_deep_ens, make_dssm, make_vrnn, make_lt_structured, make_lt_unstructured
 from utils.model_builders import build_model_from_cfg
+
+from utils.gen_figs import save_update_loss_curve
+
+def _cfg_get(cfg, key: str, default=None):
+    """Works for dict configs or argparse/SimpleNamespace configs."""
+    if cfg is None:
+        return default
+    if isinstance(cfg, dict):
+        return cfg.get(key, default)
+    return getattr(cfg, key, default)
+
+def _epoch_seed(cfg, ep: int, jump: int = 1) -> int:
+    """Deterministic new stream per epoch."""
+    return int(_cfg_get(cfg, "seed", 0)) + (ep - 1) * jump
+
 
 def _ensure_BND(x: torch.Tensor) -> torch.Tensor:
     # Accept (B,D) -> (B,1,D)
@@ -350,40 +372,36 @@ class Trainer:
 
     # -------------------- Data helpers --------------------
 
-    def materialize_stream(self) -> Tuple[torch.Tensor, torch.Tensor]:
+    def materialize_stream(self, cfg, *, T: int | None = None, seed: int | None = None):
         """
-        Materialize a single stream as:
-        x_seq: (T, N_t, x_dim)
-        y_seq: (T, N_t, y_dim)
+        Materialize one stream:
+        x_seq: (T, N_t, D_x)
+        y_seq: (T, N_t, D_y)
+        """
+        T = int(T if T is not None else _cfg_get(cfg, "T"))
+        seed = int(seed if seed is not None else _cfg_get(cfg, "seed", 0))
+        N_t = int(_cfg_get(cfg, "N_t", 1))
 
-        This matches SyntheticE1 which yields (N_t, D) per time step.
-        """
-        args = next(iter(self.run_cfgs.values()))
-        ds = SyntheticE1(T=args.T, seed=args.seed, N_t=getattr(args, "N_t", 1))
+        ds = SyntheticE1(T=T, seed=seed, N_t=N_t)
         loader = DataLoader(ds, batch_size=1, num_workers=0)
 
-        xs: List[torch.Tensor] = []
-        ys: List[torch.Tensor] = []
-
+        xs, ys = [], []
         for x, y, _t in loader:
-            # x,y expected: (B=1, N_t, D)
-            assert isinstance(x, torch.Tensor) and isinstance(y, torch.Tensor)
-            assert x.dim() == 3 and y.dim() == 3, f"Expected (B,N_t,D). Got x={x.shape}, y={y.shape}"
-            assert x.shape[0] == 1 and y.shape[0] == 1, f"Expected batch_size=1. Got x={x.shape}, y={y.shape}"
-            assert x.shape[1] == y.shape[1], f"N_t mismatch: x={x.shape}, y={y.shape}"
+            x = _ensure_BND(x)  # (1,N_t,Dx)
+            y = _ensure_BND(y)  # (1,N_t,Dy)
+            xs.append(x.squeeze(0))
+            ys.append(y.squeeze(0))
 
-            xs.append(x[0])  # -> (N_t, D)
-            ys.append(y[0])  # -> (N_t, D)
-
-        x_seq = torch.stack(xs, dim=0)  # (T, N_t, D)
-        y_seq = torch.stack(ys, dim=0)  # (T, N_t, D)
+        x_seq = torch.stack(xs, dim=0)
+        y_seq = torch.stack(ys, dim=0)
         return x_seq, y_seq
+
 
 
     # -------------------- Eval helpers (mirrors scripts) --------------------
 
     @torch.no_grad()
-    def eval_regression(self, model: nn.Module, save_folder: Path) -> Dict[str, Any]:
+    def eval_regression(self, model: nn.Module, save_folder: Path | None, eval_cfg=None) -> Dict[str, Any]:
         """
         Returns a FLAT dict of numpy arrays + python scalars (int/float), ready for np.savez.
 
@@ -407,12 +425,19 @@ class Trainer:
             series__cov1        : (T,)
             series__cov2        : (T,)
         """
-        args = SimpleNamespace(**self.common_dict["eval"])
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        K = int(getattr(model, "M", getattr(args, "K_eval", 1)))
+        cfg = eval_cfg  # dict or namespace
+
+        device = _cfg_get(cfg, "device", "cuda" if torch.cuda.is_available() else "cpu")
+        T_eval = int(_cfg_get(cfg, "T_eval", _cfg_get(cfg, "T")))
+        seed_eval = int(_cfg_get(cfg, "seed_eval", int(_cfg_get(cfg, "seed", 0)) + 10_000))
+        N_t = int(_cfg_get(cfg, "N_t", 1))
+        K_eval = int(_cfg_get(cfg, "K_eval", _cfg_get(cfg, "K", 1)))
+
+        # DeepEnsemble uses M regardless; others use K_eval
+        K = int(getattr(model, "M", K_eval))
 
         model.eval()
-        ds = SyntheticE1(T=args.T_eval, seed=args.seed_eval, N_t=args.N_t)
+        ds = SyntheticE1(T=T_eval, seed=seed_eval, N_t=N_t)
         loader = DataLoader(ds, batch_size=1, num_workers=0)
 
         # --- storage per time step (store as torch CPU first, convert once at end) ---
@@ -595,7 +620,7 @@ class Trainer:
         return out
 
     @torch.no_grad()
-    def eval_regression_stateful(self, model: Any, save_folder: Optional[Path] = None) -> Dict[str, Any]:
+    def eval_regression_stateful(self, model: nn.Module, save_folder: Path | None, eval_cfg=None) -> Dict[str, Any]:
         """
         Stateful VRNN eval: filtering-style predict-then-update.
 
@@ -620,13 +645,16 @@ class Trainer:
             series__cov1        : (T,)
             series__cov2        : (T,)
         """
-        args = self.args
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        K = int(getattr(args, "K_eval", 1))
-        K_state = int(getattr(args, "K_state", 1))  # posterior samples for update_state; keep 1 unless you need otherwise
+        cfg = eval_cfg
+
+        device = _cfg_get(cfg, "device", "cuda" if torch.cuda.is_available() else "cpu")
+        T_eval = int(_cfg_get(cfg, "T_eval", _cfg_get(cfg, "T")))
+        seed_eval = int(_cfg_get(cfg, "seed_eval", int(_cfg_get(cfg, "seed", 0)) + 10_000))
+        N_t = int(_cfg_get(cfg, "N_t", 1))
+        K_eval = int(_cfg_get(cfg, "K_eval", _cfg_get(cfg, "K", 1)))
 
         model.eval()
-        ds = SyntheticE1(T=args.T_eval, seed=args.seed_eval, N_t=args.N_t)
+        ds = SyntheticE1(T=T_eval, seed=seed_eval, N_t=N_t)
         loader = DataLoader(ds, batch_size=1, num_workers=0)
 
         # --- init filter state ---
@@ -680,21 +708,21 @@ class Trainer:
             # -----------------------------
             # 1) PRIOR predictive samples
             # -----------------------------
-            mu_samps_flat, logvar_samps_flat = model.predict(h_prev=h, x_t=x, K=K)  # (K, B*N_t, D_y)
+            mu_samps_flat, logvar_samps_flat = model.predict(h_prev=h, x_t=x, K=K_eval)  # (K, B*N_t, D_y)
             if mu_samps_flat.ndim != 3 or logvar_samps_flat.ndim != 3:
                 raise ValueError(
                     f"model.predict must return (K,B*N_t,D_y). Got mu {mu_samps_flat.shape}, logvar {logvar_samps_flat.shape}"
                 )
             if mu_samps_flat.shape != logvar_samps_flat.shape:
                 raise ValueError(f"mu/logvar mismatch: {mu_samps_flat.shape} vs {logvar_samps_flat.shape}")
-            if mu_samps_flat.shape[0] != K:
-                raise ValueError(f"K mismatch: requested K={K}, got {mu_samps_flat.shape[0]}")
+            if mu_samps_flat.shape[0] != K_eval:
+                raise ValueError(f"K mismatch: requested K={K_eval}, got {mu_samps_flat.shape[0]}")
             if mu_samps_flat.shape[1] != B * N_t:
                 raise ValueError(f"Expected B*N_t={B*N_t} in dim1, got {mu_samps_flat.shape[1]}")
 
             # reshape to per-point: (K, N_t, D_y) since B=1
-            mu_samps = mu_samps_flat.reshape(K, N_t, D_y)
-            logvar_samps = logvar_samps_flat.reshape(K, N_t, D_y)
+            mu_samps = mu_samps_flat.reshape(K_eval, N_t, D_y)
+            logvar_samps = logvar_samps_flat.reshape(K_eval, N_t, D_y)
             var_samps = torch.exp(logvar_samps).clamp_min(1e-12)
 
             # -----------------------------
@@ -750,7 +778,7 @@ class Trainer:
             # -----------------------------
             # 3) FILTER UPDATE (posterior)
             # -----------------------------
-            h = model.update_state(h_prev=h, x_t=x, y_t=y, K=K_state)
+            h = model.update_state(h_prev=h, x_t=x, y_t=y, K=K_eval)
 
         n_steps = max(1, n_steps)
 
@@ -819,67 +847,76 @@ class Trainer:
 
     # -------------------- Public entrypoint --------------------
 
-    def train(self) -> TrainReturn:
+    def train(self):
         """Dispatch based on args.model / args.model_name."""
-        for name, args in self.run_cfgs.items():
+        for name in self.run_cfgs.keys():
             if name in ["bbb", "BBB"]:
-                return self.train_bbb()
-            if name in ["dssm", "DSSM"]:
-                return self.train_dssm()
-            if name in ["vrnn", "VRNN"]:
-                return self.train_vrnn()
-            if name in ["deepens", "deep_ensemble", "deep-ensemble", "deepens.", "DeepEns"]:
-                return self.train_deep_ensemble()
-            if name in ["mc-do", "mc_dropout", "mc-dropout", "mcdo", "MC-DO"]:
-                return self.train_mc_dropout()
-            if name in ["lt", "latenttrack", "LT_structured", "LT_unstructured"]:
-                return self.train_latenttrack()
-            raise ValueError(f"Unknown model '{name}' (args.model={getattr(args,'model_name',None)})")
+                self.train_bbb()
+            elif name in ["dssm", "DSSM"]:
+                self.train_dssm()
+            elif name in ["vrnn", "VRNN"]:
+                self.train_vrnn()
+            elif name in ["deepens", "deep_ensemble", "deep-ensemble", "deepens.", "DeepEns"]:
+                self.train_deep_ensemble()
+            elif name in ["mc-do", "mc_dropout", "mc-dropout", "mcdo", "MC-DO"]:
+                self.train_mc_dropout()
+            elif name in ["lt", "latenttrack", "LT_structured", "LT_unstructured"]:
+                self.train_latenttrack(lt_type=name)
+            else:
+                raise ValueError(f"Unknown model {name}")
 
     # -------------------- Baselines (ported from train_baselines.py) --------------------
 
     def train_bbb(self) -> TrainReturn:
-        args = self.run_cfgs["BBB"]
+        cfg = self.run_cfgs["BBB"]
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        seed = args.seed
-        _seed_all(args.seed)
+        seed = cfg.seed
+        _seed_all(cfg.seed)
 
         save_path = self.save_path
         if save_path is not None:
-            experiment = args.experiment
+            experiment = cfg.experiment
             model_name = "BBB"
             save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
         else:
             save_folder = None
 
-        x_seq, y_seq = self.materialize_stream()
-        x_seq = x_seq.to(device)
-        y_seq = y_seq.to(device)
-        T = x_seq.shape[0]
+        # x_seq, y_seq = self.materialize_stream()
+        # x_seq = x_seq.to(device)
+        # y_seq = y_seq.to(device)
+        # T = x_seq.shape[0]
 
-        model = BBBMLP(in_dim=1, hidden=args.hidden, out_dim=1).to(device)
-        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+        model = build_model_from_cfg(self.model_dict["BBB"]).to(device)
+        # model = BBBMLP(in_dim=1, hidden=cfg.hidden, out_dim=1).to(device)
+        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
 
-        K = args.K_train
-        W = args.window
-        S = args.stride
-        N_t = args.N_t
+        K = cfg.K_train
+        W = cfg.window
+        S = cfg.stride
+        N_t = cfg.N_t
 
         weighter = WindowWeighter(
-            weighting=getattr(args, "weighting", "uniform"),
-            recency_lambda=getattr(args, "recency_lambda", 1.0),
-            surprise_alpha=getattr(args, "surprise_alpha", 1.0),
-            ema_alpha=getattr(args, "ema_alpha", 0.9),
+            weighting=getattr(cfg, "weighting", "uniform"),
+            recency_lambda=getattr(cfg, "recency_lambda", 1.0),
+            surprise_alpha=getattr(cfg, "surprise_alpha", 1.0),
+            ema_alpha=getattr(cfg, "ema_alpha", 0.9),
         )
 
         last_logs: Dict[str, float] = {}
+        trace = {"step": [], "loss": [], "nll": [], "kl": [], "elbo": []}
+        update_step = 0
+
 
         # DELETE ====================================================================================
         # with torch.no_grad():
         #     mu_w_prev = model.l1.mu_w.clone()
         # ===========================================================================================
 
-        for ep in range(1, args.epochs + 1):
+        for ep in range(1, cfg.epochs + 1):
+            x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
+            x_seq = x_seq.to(device)
+            y_seq = y_seq.to(device)
+            T = x_seq.shape[0]
 
             # DELETE ========================================================================
             # with torch.no_grad():
@@ -906,6 +943,7 @@ class Trainer:
 
                 nlls: List[torch.Tensor] = []
                 elbos: List[torch.Tensor] = []
+                kls: List[torch.Tensor] = []
 
                 for u in range(start, end):
                     x_u = x_seq[u : u + 1]
@@ -929,13 +967,13 @@ class Trainer:
 
                     elif nll_u.dim() == 2 and nll_u.shape[0] == N_t and nll_u.shape[1] == D_y:
                         # [N_t, D_y] -> scalar: sum over N_t and D_y (K implicitly 1)
-                        assert args.K == 1, f"Got nll_u [N_t,D_y] but args.K={args.K}. Shape={tuple(nll_u.shape)}"
+                        assert cfg.K_train == 1, f"Got nll_u [N_t,D_y] but args.K={cfg.K}. Shape={tuple(nll_u.shape)}"
                         nll_u = nll_u.sum(dim=-1).sum(dim=0)
 
                     else:
                         raise AssertionError(
                             f"Unexpected nll_u shape. "
-                            f"Got {tuple(nll_u.shape)}; expected [K,N_t,D_y]=[{args.K},{N_t},{D_y}] "
+                            f"Got {tuple(nll_u.shape)}; expected [K,N_t,D_y]=[{cfg.K},{N_t},{D_y}] "
                             f"or [N_t,D_y]=[{N_t},{D_y}] when K==1."
                         )
 
@@ -945,9 +983,10 @@ class Trainer:
                     else:
                         assert kl_u.dim() == 0, f"Unexpected kl_u shape: {tuple(kl_u.shape)}"
 
-                    elbo_u = -(nll_u + args.beta * kl_u)
+                    elbo_u = -(nll_u + cfg.beta * kl_u)
 
                     nlls.append(nll_u)
+                    kls.append(kl_u)
                     elbos.append(elbo_u)
 
                     logs["nll"] += float(nll_u.item())
@@ -956,6 +995,7 @@ class Trainer:
                     n += 1
 
                 nlls_t = torch.stack(nlls, dim=0)  # [L]
+                kls_t = torch.stack(kls, dim=0)  # [L]
                 elbos_t = torch.stack(elbos, dim=0)  # [L]
 
                 w = weighter.compute_weights(nlls_t.detach())
@@ -964,6 +1004,29 @@ class Trainer:
 
                 total_elbo = (w_norm * elbos_t).sum()
                 loss = -total_elbo
+
+                if (update_step % int(getattr(cfg, "print_every", 10)) == 0) or (end == T):
+                    nll_u_mean = float(torch.stack(nlls).mean().item()) if len(nlls) else float("nan")
+                    kl_u_mean  = float(torch.stack(kls).mean().item())  if len(kls)  else float("nan")
+                    loss_val   = float(loss.item())
+                    print(
+                        f"[BBB] ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
+                        f"loss={loss_val:.4f} nll={nll_u_mean:.4f} kl={kl_u_mean:.4f}"
+                    )
+
+
+                # --- per-update diagnostics ---
+                trace["step"].append(float(update_step))
+                trace["loss"].append(float(loss.item()))
+                trace["elbo"].append(float(total_elbo.item()))
+
+                # window-avg nll/kl (compute kls alongside nlls)
+                trace["nll"].append(float(nlls_t.mean().item()))
+                # For BBB you already have kl_u each u; just store it in a list too:
+                #   (see tiny edit below)
+                trace["kl"].append(float(kls_t.mean().item()))
+
+                update_step += 1
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -977,8 +1040,8 @@ class Trainer:
                 # print(f"grad_norm={gnorm:.3e}, loss={loss.item():.4f}")
                 # =============================================================================
 
-                if getattr(args, "grad_clip", 0.0) > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                if getattr(cfg, "grad_clip", 0.0) > 0:
+                    nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
                 opt.step()
 
             # DELETE THIS =================================================================
@@ -997,51 +1060,73 @@ class Trainer:
             save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
             model_path = save_folder.joinpath("model.pt")
-            save_single(model_path, model, opt, args=args, metrics=last_logs, epoch=args.epochs)
+            save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates", title="BBB per-update diagnostics")
+            save_single(model_path, model, opt, args=cfg, metrics=last_logs, epoch=cfg.epochs)
             print(f"[BBB] Saved checkpoint: {save_folder}")
 
-        test_metrics = self.eval_regression(model, save_folder)
+        test_metrics = self.eval_regression(model, save_folder, eval_cfg=cfg)
         return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
 
     def train_dssm(self) -> TrainReturn:
-        args = self.run_cfgs["DSSM"]
+        cfg = self.run_cfgs["DSSM"]
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        seed = args.seed
+        seed = cfg.seed
         _seed_all(seed)
 
         save_path = self.save_path
         if save_path is not None:
-            experiment = args.experiment
+            experiment = cfg.experiment
             model_name = "DSSM"
             save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
         else:
             save_folder = None
 
-        x_seq, y_seq = self.materialize_stream()
-        x_seq = x_seq.to(device)
-        y_seq = y_seq.to(device)
-        T = x_seq.shape[0]
+        # x_seq, y_seq = self.materialize_stream()
+        # x_seq = x_seq.to(device)
+        # y_seq = y_seq.to(device)
+        # T = x_seq.shape[0]
 
-        model = DSSM(x_dim=1, y_dim=1, h_dim=args.state_dim, z_dim=args.z_dim).to(device)
-        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+        x_dim = cfg.x_dim
+        y_dim = cfg.y_dim
+        z_dim = cfg.z_dim
+        state_dim = cfg.state_dim
+        e_dim = cfg.embed_dim
+        post_hidden_dim = cfg.post_hidden_dim
+        mlp_dim = cfg.mlp_dim
 
-        W = args.window
-        S = args.stride
-        beta = float(getattr(args, "beta", 1.0))
+        model = build_model_from_cfg(self.model_dict["DSSM"]).to(device)
+
+        # model = DSSM(x_dim=x_dim, y_dim=y_dim, h_dim=state_dim,
+        #               z_dim=z_dim, e_dim=e_dim, hidden_dim=mlp_dim, post_hidden_dim=post_hidden_dim,).to(device)
+
+        # model = DSSM(x_dim=1, y_dim=1, h_dim=cfg.state_dim, z_dim=cfg.z_dim).to(device)
+        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+
+        W = cfg.window
+        S = cfg.stride
+        beta = float(getattr(cfg, "beta", 1.0))
 
         weighter = WindowWeighter(
-            weighting=getattr(args, "weighting", "uniform"),
-            recency_lambda=getattr(args, "recency_lambda", 1.0),
-            surprise_alpha=getattr(args, "surprise_alpha", 1.0),
-            ema_alpha=getattr(args, "ema_alpha", 0.9),
+            weighting=getattr(cfg, "weighting", "uniform"),
+            recency_lambda=getattr(cfg, "recency_lambda", 1.0),
+            surprise_alpha=getattr(cfg, "surprise_alpha", 1.0),
+            ema_alpha=getattr(cfg, "ema_alpha", 0.9),
         )
 
-        K_train = int(getattr(args, "K_elbo", getattr(args, "K", 1)))
+        K_train = int(getattr(cfg, "K_elbo", getattr(cfg, "K", 1)))
 
         last_logs: Dict[str, float] = {}
-        for ep in range(1, args.epochs + 1):
+        trace = {"step": [], "loss": [], "nll": [], "kl": []}
+        update_step = 0
+
+        for ep in range(1, cfg.epochs + 1):
             model.train()
             weighter.reset()
+
+            x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
+            x_seq = x_seq.to(device)
+            y_seq = y_seq.to(device)
+            T = x_seq.shape[0]
 
             logs: Dict[str, float] = {"nll": 0.0, "kl": 0.0, "loss": 0.0}
             n = 0
@@ -1073,6 +1158,7 @@ class Trainer:
                 h = h_prefix
                 losses_u: List[torch.Tensor] = []
                 nlls_u: List[float] = []
+                kls_u: List[float] = []
 
                 for u in range(start, end):
                     x_u = x_seq[u : u + 1]
@@ -1087,6 +1173,7 @@ class Trainer:
                     )
                     losses_u.append(loss_u)
                     nlls_u.append(float(stats_u.get("nll", 0.0)))
+                    kls_u.append(float(stats_u.get("kl", 0.0)))
 
                     logs["nll"] += float(stats_u.get("nll", 0.0))
                     logs["kl"] += float(stats_u.get("kl", 0.0))
@@ -1101,10 +1188,27 @@ class Trainer:
                 losses_t = torch.stack(losses_u, dim=0)  # [L]
                 loss = (w * losses_t).sum()
 
+                # ---- progress print (once per update) ----
+                if (update_step % int(getattr(cfg, "print_every", 10)) == 0) or (end == T):
+                    nll_u_mean = float(np.mean(nlls_u)) if len(nlls_u) else float("nan")
+                    kl_u_mean  = float(np.mean(kls_u))  if len(kls_u)  else float("nan")
+                    loss_val   = float(loss.item())
+                    print(
+                        f"[DSSM] "
+                        f"ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
+                        f"loss={loss_val:.4f} nll={nll_u_mean:.4f} kl={kl_u_mean:.4f}"
+                    )
+
+                trace["step"].append(float(update_step))
+                trace["loss"].append(float(loss.item()))
+                trace["nll"].append(float(np.mean(nlls_u) if len(nlls_u) else 0.0))
+                trace["kl"].append(float(np.mean(kls_u) if len(kls_u) else 0.0))
+                update_step += 1
+
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                if getattr(args, "grad_clip", 0.0) > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                if getattr(cfg, "grad_clip", 0.0) > 0:
+                    nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
                 opt.step()
 
             for k in logs:
@@ -1116,47 +1220,57 @@ class Trainer:
             save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
             model_path = save_folder.joinpath("model.pt")
-            save_single(model_path, model, opt, args=args, metrics=last_logs, epoch=args.epochs)
+            save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates", title="<MODEL> per-update diagnostics")
+            save_single(model_path, model, opt, args=cfg, metrics=last_logs, epoch=cfg.epochs)
             print(f"[DSSM] Saved checkpoint: {save_folder}")
 
-        test_metrics = self.eval_regression_stateful(model, save_folder=save_folder)
+        test_metrics = self.eval_regression_stateful(model, save_folder, eval_cfg=cfg)
         return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
 
 
     def train_vrnn(self) -> TrainReturn:
-        args = self.run_cfgs["VRNN"]
+        cfg = self.run_cfgs["VRNN"]
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        seed = args.seed
+        seed = cfg.seed
         _seed_all(seed)
 
         save_path = self.save_path
         if save_path is not None:
-            experiment = args.experiment
+            experiment = cfg.experiment
             model_name = "VRNN"
             save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
         else:
             save_folder = None
 
-        x_seq, y_seq = self.materialize_stream()
-        x_seq = x_seq.to(device)
-        y_seq = y_seq.to(device)
-        T = x_seq.shape[0]
+        # x_seq, y_seq = self.materialize_stream()
+        # x_seq = x_seq.to(device)
+        # y_seq = y_seq.to(device)
+        # T = x_seq.shape[0]
 
-        model = VRNN(x_dim=1, y_dim=1, h_dim=args.state_dim, z_dim=args.z_dim).to(device)
-        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+        x_dim = cfg.x_dim
+        y_dim = cfg.y_dim
+        h_dim = cfg.state_dim
+        z_dim = cfg.z_dim
+        latent_dim = cfg.latent_dim
+        hidden_dim = cfg.hidden_dim
 
-        W = args.window
-        S = args.stride
-        beta = float(getattr(args, "beta", 1.0))
+        model = build_model_from_cfg(self.model_dict["VRNN"]).to(device)
+        # model = VRNN(x_dim=x_dim, y_dim=y_dim, h_dim=h_dim, z_dim=z_dim, latent_dim=latent_dim, hidden_dim=hidden_dim).to(device)
+
+        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+
+        W = cfg.window
+        S = cfg.stride
+        beta = float(getattr(cfg, "beta", 1.0))
 
         weighter = WindowWeighter(
-            weighting=getattr(args, "weighting", "uniform"),
-            recency_lambda=getattr(args, "recency_lambda", 1.0),
-            surprise_alpha=getattr(args, "surprise_alpha", 1.0),
-            ema_alpha=getattr(args, "ema_alpha", 0.9),
+            weighting=getattr(cfg, "weighting", "uniform"),
+            recency_lambda=getattr(cfg, "recency_lambda", 1.0),
+            surprise_alpha=getattr(cfg, "surprise_alpha", 1.0),
+            ema_alpha=getattr(cfg, "ema_alpha", 0.9),
         )
 
-        K_train = int(getattr(args, "K_elbo", getattr(args, "K", 1)))
+        K_train = int(getattr(cfg, "K_elbo", getattr(cfg, "K", 1)))
 
         # # DELETE ============================================================
         # with torch.no_grad():
@@ -1164,9 +1278,17 @@ class Trainer:
         # # ===================================================================
 
         last_logs: Dict[str, float] = {}
-        for ep in range(1, args.epochs + 1):
+        trace = {"step": [], "loss": [], "nll": [], "kl": []}
+        update_step = 0
+
+        for ep in range(1, cfg.epochs + 1):
             model.train()
             weighter.reset()
+
+            x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
+            x_seq = x_seq.to(device)
+            y_seq = y_seq.to(device)
+            T = x_seq.shape[0]
 
             logs: Dict[str, float] = {"nll": 0.0, "kl": 0.0, "loss": 0.0}
             n = 0
@@ -1199,6 +1321,7 @@ class Trainer:
                 h = h_prefix
                 losses_u: List[torch.Tensor] = []
                 nlls_u: List[float] = []
+                kls_u: List[float] = []
 
                 for u in range(start, end):
                     x_u = x_seq[u : u + 1]
@@ -1213,6 +1336,7 @@ class Trainer:
                     )
                     losses_u.append(loss_u)
                     nlls_u.append(float(stats_u.get("nll", 0.0)))
+                    kls_u.append(float(stats_u.get("kl", 0.0)))
 
                     logs["nll"] += float(stats_u.get("nll", 0.0))
                     logs["kl"] += float(stats_u.get("kl", 0.0))
@@ -1227,10 +1351,26 @@ class Trainer:
                 losses_t = torch.stack(losses_u, dim=0)  # [L]
                 loss = (w * losses_t).sum()
 
+                if (update_step % int(getattr(cfg, "print_every", 10)) == 0) or (end == T):
+                    nll_u_mean = float(np.mean(nlls_u)) if len(nlls_u) else float("nan")
+                    kl_u_mean  = float(np.mean(kls_u))  if len(kls_u)  else float("nan")
+                    loss_val   = float(loss.item())
+                    print(
+                        f"[VRNN] "
+                        f"ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
+                        f"loss={loss_val:.4f} nll={nll_u_mean:.4f} kl={kl_u_mean:.4f}"
+                    )
+
+                trace["step"].append(float(update_step))
+                trace["loss"].append(float(loss.item()))
+                trace["nll"].append(float(np.mean(nlls_u) if len(nlls_u) else 0.0))
+                trace["kl"].append(float(np.mean(kls_u) if len(kls_u) else 0.0))
+                update_step += 1
+
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                if getattr(args, "grad_clip", 0.0) > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                if getattr(cfg, "grad_clip", 0.0) > 0:
+                    nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
                 opt.step()
 
             # # DELETE =======================================================
@@ -1251,51 +1391,54 @@ class Trainer:
             save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
             model_path = save_folder.joinpath("model.pt")
-            save_single(model_path, model, opt, args=args, metrics=last_logs, epoch=args.epochs)
+            save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates", title="<MODEL> per-update diagnostics")
+            save_single(model_path, model, opt, args=cfg, metrics=last_logs, epoch=cfg.epochs)
             print(f"[VRNN] Saved checkpoint: {save_folder}")
 
-        test_metrics = self.eval_regression_stateful(model, save_folder=save_folder)
+        test_metrics = self.eval_regression_stateful(model, save_folder, eval_cfg=cfg)
         return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
 
 
     def train_deep_ensemble(self) -> TrainReturn:
-        args = self.run_cfgs["DeepEns"]
+        cfg = self.run_cfgs["DeepEns"]
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        seed = args.seed
+        seed = cfg.seed
         _seed_all(seed)
 
         save_path = self.save_path
         if save_path is not None:
-            experiment = args.experiment
+            experiment = cfg.experiment
             model_name = "DeepEnsemble"
             save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
         else:
             save_folder = None
 
-        x_seq, y_seq = self.materialize_stream()
-        x_seq = x_seq.to(device)  # (T, N_t, D_x) in your new stream
-        y_seq = y_seq.to(device)  # (T, N_t, D_y)
-        T = x_seq.shape[0]
+        # x_seq, y_seq = self.materialize_stream()
+        # x_seq = x_seq.to(device)  # (T, N_t, D_x) in your new stream
+        # y_seq = y_seq.to(device)  # (T, N_t, D_y)
+        # T = x_seq.shape[0]
 
         # Each member outputs concatenated (mu, logvar): out_dim = 2*D_y
         # For E1 D_y=1 so out_dim=2 is correct.
-        def ctor():
-            return MLP(in_dim=1, hidden=args.hidden, out_dim=2, dropout_p=0.0)
 
-        model = DeepEnsemble(ctor, M=args.M).to(device)
+        model = build_model_from_cfg(self.model_dict["DeepEns"]).to(device)
+        # def ctor():
+        #     return MLP(in_dim=1, hidden=cfg.hidden, out_dim=2, dropout_p=0.0)
+
+        # model = DeepEnsemble(ctor, M=cfg.M).to(device)
 
         # Single optimizer over ALL members (cleanest + identical to MC-DO structure)
-        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
 
-        W = args.window
-        S = args.stride
-        N_t = args.N_t
+        W = cfg.window
+        S = cfg.stride
+        N_t = cfg.N_t
 
         weighter = WindowWeighter(
-            weighting=getattr(args, "weighting", "uniform"),
-            recency_lambda=getattr(args, "recency_lambda", 1.0),
-            surprise_alpha=getattr(args, "surprise_alpha", 1.0),
-            ema_alpha=getattr(args, "ema_alpha", 0.9),
+            weighting=getattr(cfg, "weighting", "uniform"),
+            recency_lambda=getattr(cfg, "recency_lambda", 1.0),
+            surprise_alpha=getattr(cfg, "surprise_alpha", 1.0),
+            ema_alpha=getattr(cfg, "ema_alpha", 0.9),
         )
 
         def _member_nll_scalar(m: nn.Module, x_u: torch.Tensor, y_u: torch.Tensor) -> torch.Tensor:
@@ -1334,10 +1477,17 @@ class Trainer:
             return nll_mat.sum(dim=-1).sum(dim=0)
 
         last_logs: Dict[str, float] = {}
+        trace = {"step": [], "loss": [], "nll": []}
+        update_step = 0
 
-        for ep in range(1, args.epochs + 1):
+        for ep in range(1, cfg.epochs + 1):
             model.train()
             weighter.reset()
+
+            x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
+            x_seq = x_seq.to(device)
+            y_seq = y_seq.to(device)
+            T = x_seq.shape[0]
 
             logs: Dict[str, float] = {"nll": 0.0}
             n = 0  # number of u's processed (same as MC-DO)
@@ -1382,10 +1532,24 @@ class Trainer:
                 # 3) weighted loss (grad flows into members through nlls_t only)
                 loss = (w_norm * nlls_t).sum()
 
+                if (update_step % int(getattr(cfg, "print_every", 10)) == 0) or (end == T):
+                    nll_u_mean = float(np.mean(nlls_u)) if len(nlls_u) else float("nan")
+                    loss_val   = float(loss.item())
+                    print(
+                        f"[DeepEns] "
+                        f"ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
+                        f"loss={loss_val:.4f} nll={nll_u_mean:.4f}"
+                    )
+
+                trace["step"].append(float(update_step))
+                trace["loss"].append(float(loss.item()))
+                trace["nll"].append(float(nlls_t.mean().item()))
+                update_step += 1
+
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-                if getattr(args, "grad_clip", 0.0) > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                if getattr(cfg, "grad_clip", 0.0) > 0:
+                    nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
                 opt.step()
                 # print(f"Δθ_mean_abs={((torch.cat([p.detach().flatten() for p in model.parameters()]) - getattr(model,'_prev_theta', torch.cat([p.detach().flatten() for p in model.parameters()]))).abs().mean().item()):.3e}"); model._prev_theta = torch.cat([p.detach().flatten() for p in model.parameters()]).clone()
 
@@ -1399,58 +1563,67 @@ class Trainer:
             save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
             model_path = save_folder.joinpath("model.pt")
-            save_single(model_path, model, opt, args=args, metrics=last_logs, epoch=args.epochs)
+            save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates", title="DeepEns per-update diagnostics")
+            save_single(model_path, model, opt, args=cfg, metrics=last_logs, epoch=cfg.epochs)
             print(f"[DeepEns] Saved checkpoint: {save_folder}")
 
         # unified eval (requires DeepEnsemble.predict to return (mu_samps, logvar_samps))
-        test_metrics = self.eval_regression(model, save_folder)
+        test_metrics = self.eval_regression(model, save_folder, eval_cfg=cfg)
         return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
 
 
 
     def train_mc_dropout(self) -> TrainReturn:
-        args = self.run_cfgs["MC-DO"]
+        cfg = self.run_cfgs["MC-DO"]
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        seed = args.seed
+        seed = cfg.seed
         _seed_all(seed)
 
         save_path = self.save_path
         if save_path is not None:
-            experiment = args.experiment
+            experiment = cfg.experiment
             model_name = "MC-DO"
             save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
         else:
             save_folder = None
 
-        x_seq, y_seq = self.materialize_stream()
-        x_seq = x_seq.to(device)
-        y_seq = y_seq.to(device)
-        T = x_seq.shape[0]
+        # x_seq, y_seq = self.materialize_stream()
+        # x_seq = x_seq.to(device)
+        # y_seq = y_seq.to(device)
+        # T = x_seq.shape[0]
 
-        base = MLP(in_dim=1, hidden=args.hidden, out_dim=2, dropout_p=args.dropout_p).to(device)
-        model = MCDropoutNet(base, p=args.dropout_p).to(device)
-        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+        model = build_model_from_cfg(self.model_dict["MC-DO"]).to(device)
+        # base = MLP(in_dim=1, hidden=cfg.hidden, out_dim=2, dropout_p=cfg.dropout_p).to(device)
+        # model = MCDropoutNet(base, p=cfg.dropout_p).to(device)
+        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
 
-        K = args.K
-        W = args.window
-        S = args.stride
-        N_t = args.N_t
+        K = cfg.K_train
+        W = cfg.window
+        S = cfg.stride
+        N_t = cfg.N_t
 
         weighter = WindowWeighter(
-            weighting=getattr(args, "weighting", "uniform"),
-            recency_lambda=getattr(args, "recency_lambda", 1.0),
-            surprise_alpha=getattr(args, "surprise_alpha", 1.0),
-            ema_alpha=getattr(args, "ema_alpha", 0.9),
+            weighting=getattr(cfg, "weighting", "uniform"),
+            recency_lambda=getattr(cfg, "recency_lambda", 1.0),
+            surprise_alpha=getattr(cfg, "surprise_alpha", 1.0),
+            ema_alpha=getattr(cfg, "ema_alpha", 0.9),
         )
 
         last_logs: Dict[str, float] = {}
+        trace = {"step": [], "loss": [], "nll": []}
+        update_step = 0
+
 
         # DELETE ====================================================================================
         # with torch.no_grad():
         #     mu_w_prev = model.l1.mu_w.clone()
         # ===========================================================================================
 
-        for ep in range(1, args.epochs + 1):
+        for ep in range(1, cfg.epochs + 1):
+            x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
+            x_seq = x_seq.to(device)
+            y_seq = y_seq.to(device)
+            T = x_seq.shape[0]
 
             # DELETE ========================================================================
             # with torch.no_grad():
@@ -1499,13 +1672,13 @@ class Trainer:
 
                     elif nll_u.dim() == 2 and nll_u.shape[0] == N_t and nll_u.shape[1] == D_y:
                         # [N_t, D_y] -> scalar: sum over N_t and D_y (K implicitly 1)
-                        assert args.K == 1, f"Got nll_u [N_t,D_y] but args.K={args.K}. Shape={tuple(nll_u.shape)}"
+                        assert cfg.K_train == 1, f"Got nll_u [N_t,D_y] but args.K={cfg.K}. Shape={tuple(nll_u.shape)}"
                         nll_u = nll_u.sum(dim=-1).sum(dim=0)
 
                     else:
                         raise AssertionError(
                             f"Unexpected nll_u shape. "
-                            f"Got {tuple(nll_u.shape)}; expected [K,N_t,D_y]=[{args.K},{N_t},{D_y}] "
+                            f"Got {tuple(nll_u.shape)}; expected [K,N_t,D_y]=[{cfg.K},{N_t},{D_y}] "
                             f"or [N_t,D_y]=[{N_t},{D_y}] when K==1."
                         )
 
@@ -1522,6 +1695,20 @@ class Trainer:
 
                 loss = (w_norm * nlls_t).sum()
 
+                if (update_step % int(getattr(cfg, "print_every", 10)) == 0) or (end == T):
+                    nll_u_mean = float(torch.stack(nlls).mean().item()) if len(nlls) else float("nan")
+                    loss_val   = float(loss.item())
+                    print(
+                        f"[MC-DO] ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
+                        f"loss={loss_val:.4f} nll={nll_u_mean:.4f}"
+                    )
+
+                trace["step"].append(float(update_step))
+                trace["loss"].append(float(loss.item()))
+                trace["nll"].append(float(nlls_t.mean().item()))
+                update_step += 1
+
+
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
 
@@ -1534,8 +1721,8 @@ class Trainer:
                 # print(f"grad_norm={gnorm:.3e}, loss={loss.item():.4f}")
                 # =============================================================================
 
-                if getattr(args, "grad_clip", 0.0) > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                if getattr(cfg, "grad_clip", 0.0) > 0:
+                    nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
                 opt.step()
 
             # DELETE THIS =================================================================
@@ -1554,24 +1741,25 @@ class Trainer:
             save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
             model_path = save_folder.joinpath("model.pt")
-            save_single(model_path, model, opt, args=args, metrics=last_logs, epoch=args.epochs)
+            save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates", title="MC-DO per-update diagnostics")
+            save_single(model_path, model, opt, args=cfg, metrics=last_logs, epoch=cfg.epochs)
             print(f"[MC-DO] Saved checkpoint: {save_folder}")
 
-        test_metrics = self.eval_regression(model, save_folder)
+        test_metrics = self.eval_regression(model, save_folder, eval_cfg=cfg)
         return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
 
     # -------------------- LatentTrack --------------------
 
-    def train_latenttrack(self) -> TrainReturn:
-        args = self.run_cfgs.get("LT_structured") if "LT_structured" in self.run_cfgs.keys() else self.run_cfgs["LT_unstructured"] 
+    def train_latenttrack(self, lt_type: str) -> TrainReturn:
+        cfg = self.run_cfgs.get(lt_type) 
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        seed = args.seed
+        seed = cfg.seed
         _seed_all(seed)
 
-        structured = bool(getattr(args, "structured", False))
+        structured = bool(getattr(cfg, "structured", False))
         save_path = self.save_path
         if save_path is not None:
-            experiment = args.experiment
+            experiment = cfg.experiment
             model_name = "LT"
             save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
             save_folder = save_folder + "_structured" if structured else save_folder + "_unstructured"
@@ -1579,73 +1767,76 @@ class Trainer:
             save_folder = None
 
         # --- stream: (T, N_t, Dx), (T, N_t, Dy) ---
-        x_seq, y_seq = self.materialize_stream()
-        x_seq = x_seq.to(device)
-        y_seq = y_seq.to(device)
-        T = x_seq.shape[0]
+        # x_seq, y_seq = self.materialize_stream()
+        # x_seq = x_seq.to(device)
+        # y_seq = y_seq.to(device)
+        # T = x_seq.shape[0]
 
-        x_dim = int(getattr(args, "x_dim", x_seq.shape[-1]))
-        y_dim = int(getattr(args, "y_dim", y_seq.shape[-1]))
+        # x_dim = int(getattr(cfg, "x_dim"))
+        # y_dim = int(getattr(cfg, "y_dim"))
 
-        lt_head_only = bool(args.lt_head_only)
-        pred_hidden = int(args.pred_hidden)
+        # lt_head_only = bool(cfg.lt_head_only)
+        # pred_hidden = int(cfg.pred_hidden)
 
-        hyper_hidden_dim = int(args.hyper_hidden_dim)
-        enc_dim = int(args.enc_dim)
-        h_dim = int(args.state_dim)
-        z_dim = int(args.z_dim)
+        # hyper_hidden_dim = int(cfg.hyper_hidden_dim)
+        # enc_dim = int(cfg.enc_dim)
+        # h_dim = int(cfg.state_dim)
+        # z_dim = int(cfg.z_dim)
 
-        K_train = int(args.K_train)
-        beta = float(args.beta)
-        kl_mc = getattr(args,'kl_mc', None)
+        K_train = int(cfg.K_train)
+        beta = float(cfg.beta)
+        kl_mc = getattr(cfg,'kl_mc', None)
 
-        predictor = predictor_template(
-            x_dim=x_dim,
-            y_dim=y_dim,
-            hidden_dim=pred_hidden,
-        )
-        for p in predictor.parameters():
-            p.requires_grad_(False)
-        predictor.eval()
+        # predictor = predictor_template(
+        #     x_dim=x_dim,
+        #     y_dim=y_dim,
+        #     hidden_dim=pred_hidden,
+        # )
+        # for p in predictor.parameters():
+        #     p.requires_grad_(False)
+        # predictor.eval()
         # do NOT .to(device)
         # do NOT add to optimizer
 
-        # Build Enc + Summarizer explicitly (so you can also save them separately),
-        # but *inject* them into LT so LT's methods use the same modules.
+        model = build_model_from_cfg(self.model_dict[lt_type]).to(device)
 
-        # enc = Enc(x_dim=x_dim, y_dim=y_dim, enc_dim=enc_dim).to(device)
-        # summ = GRUSummarizer(in_dim=enc_dim, hidden_dim=h_dim).to(device)
+        # model = LatentTrack(
+        #     h_dim=h_dim,
+        #     x_dim=x_dim,
+        #     y_dim=y_dim,
+        #     z_dim=z_dim,
+        #     hyper_hidden_dim=hyper_hidden_dim,
+        #     enc_dim=enc_dim,
+        #     predictor=predictor,
+        #     lt_head_only=lt_head_only,
+        #     structured=structured,
+        #     kl_mc=kl_mc,
+        # ).to(device)
 
-        lt = LatentTrack(
-            h_dim=h_dim,
-            x_dim=x_dim,
-            y_dim=y_dim,
-            z_dim=z_dim,
-            K=K_train,
-            hyper_hidden_dim=hyper_hidden_dim,
-            enc_dim=enc_dim,
-            predictor=predictor,
-            lt_head_only=lt_head_only,
-            structured=structured,
-            kl_mc=kl_mc,
-        ).to(device)
+        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
 
-        opt = torch.optim.Adam(lt.parameters(), lr=args.lr)
-
-        W = int(getattr(args, "window", 256))
-        S = int(getattr(args, "stride", 1))
+        W = int(getattr(cfg, "window", 256))
+        S = int(getattr(cfg, "stride", 1))
 
         weighter = WindowWeighter(
-            weighting=getattr(args, "weighting", "uniform"),
-            recency_lambda=getattr(args, "recency_lambda", 1.0),
-            surprise_alpha=getattr(args, "surprise_alpha", 1.0),
-            ema_alpha=getattr(args, "ema_alpha", 0.9),
+            weighting=getattr(cfg, "weighting", "uniform"),
+            recency_lambda=getattr(cfg, "recency_lambda", 1.0),
+            surprise_alpha=getattr(cfg, "surprise_alpha", 1.0),
+            ema_alpha=getattr(cfg, "ema_alpha", 0.9),
         )
 
         last_logs: Dict[str, float] = {}
-        for ep in range(1, args.epochs + 1):
-            lt.train()
+        trace = {"step": [], "loss": [], "nll": [], "kl": []}
+        update_step = 0
+
+        for ep in range(1, cfg.epochs + 1):
+            model.train()
             weighter.reset()
+
+            x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
+            x_seq = x_seq.to(device)
+            y_seq = y_seq.to(device)
+            T = x_seq.shape[0]
 
             logs: Dict[str, float] = {"nll": 0.0, "kl": 0.0, "loss": 0.0}
             n = 0
@@ -1665,11 +1856,11 @@ class Trainer:
                 # 1) recompute s_start (no grad)
                 # -------------------------------
                 with torch.no_grad():
-                    h_prefix = lt.summ.init_state(batch_size=1, device=device)  # (1,B,H)
+                    h_prefix = model.summ.init_state(batch_size=1, device=device)  # (1,B,H)
                     for u in range(start):
                         x_u = _ensure_BND(x_seq[u : u + 1])  # (1,N,Dx)
                         y_u = _ensure_BND(y_seq[u : u + 1])  # (1,N,Dy)
-                        h_prefix = lt.update_state(h_prefix, x_u, y_u)
+                        h_prefix = model.update_state(h_prefix, x_u, y_u)
 
                 # -------------------------------
                 # 2) training pass over window
@@ -1677,15 +1868,18 @@ class Trainer:
                 h_prev = h_prefix
                 losses_u: List[torch.Tensor] = []
                 nlls_u: List[float] = []
+                kls_u: List[float] = []
 
                 for u in range(start, end):
                     x_u = _ensure_BND(x_seq[u : u + 1])
                     y_u = _ensure_BND(y_seq[u : u + 1])
 
-                    loss_u, stats_u, h_curr = lt.elbo_step(h_prev, x_u, y_u, beta=beta)
+                    loss_u, stats_u, h_curr = model.elbo_step(h_prev, x_u, y_u, beta=beta, K=K_train)
 
                     losses_u.append(loss_u)
                     nlls_u.append(float(stats_u.get("nll", 0.0)))
+                    kls_u.append(float(stats_u.get("kl", 0.0)))
+
 
                     logs["nll"] += float(stats_u.get("nll", 0.0))
                     logs["kl"] += float(stats_u.get("kl", 0.0))
@@ -1702,6 +1896,24 @@ class Trainer:
                 losses_t = torch.stack(losses_u, dim=0)  # [L]
                 loss = (w * losses_t).sum()
 
+                # ---- progress print (once per update) ----
+                if (update_step % int(getattr(cfg, "print_every", 10)) == 0) or (end == T):
+                    nll_u_mean = float(np.mean(nlls_u)) if len(nlls_u) else float("nan")
+                    kl_u_mean  = float(np.mean(kls_u))  if len(kls_u)  else float("nan")
+                    loss_val   = float(loss.item())
+                    print(
+                        f"[LT]{' [structured]' if structured else ' [unstructured]'} "
+                        f"ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
+                        f"loss={loss_val:.4f} nll={nll_u_mean:.4f} kl={kl_u_mean:.4f}"
+                    )
+
+                trace["step"].append(float(update_step))
+                trace["loss"].append(float(loss.item()))
+                trace["nll"].append(float(np.mean(nlls_u) if len(nlls_u) else 0.0))
+                trace["kl"].append(float(np.mean(kls_u) if len(kls_u) else 0.0))
+                update_step += 1
+
+
                 # # DELETE =========================================================================
                 # print("pre enc w:",   next(lt.enc.parameters()).detach().view(-1)[0].item())
                 # print("pre summ w:",  next(lt.summ.parameters()).detach().view(-1)[0].item())
@@ -1717,8 +1929,8 @@ class Trainer:
                 opt.zero_grad(set_to_none=True)
 
                 loss.backward()
-                if getattr(args, "grad_clip", 0.0) > 0:
-                    nn.utils.clip_grad_norm_(list(lt.parameters()), args.grad_clip,
+                if getattr(cfg, "grad_clip", 0.0) > 0:
+                    nn.utils.clip_grad_norm_(list(model.parameters()), cfg.grad_clip,
                     )
                 opt.step()
 
@@ -1744,17 +1956,18 @@ class Trainer:
             save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
             model_path = save_folder / "model.pt"
-            save_single(model_path, lt, opt, args=args,
-            metrics=last_logs, epoch=args.epochs,
+            save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates", title="<MODEL> per-update diagnostics")
+            save_single(model_path, model, opt, args=cfg,
+            metrics=last_logs, epoch=cfg.epochs,
             extra={"model": "latenttrack", "structured": structured},
             )
             print(f"[LT] Saved model: {model_path}")
 
         # Stateful eval should handle LT directly (see patch below)
-        test_metrics = self.eval_regression_stateful(lt, save_folder=save_folder)
+        test_metrics = self.eval_regression_stateful(model, save_folder, eval_cfg=cfg)
 
         return TrainReturn(
-            model=lt,
+            model=model,
             optimizer=opt,
             logs=last_logs,
             test_metrics=test_metrics,
@@ -1773,11 +1986,13 @@ if __name__ == "__main__":
     #   - config_path: directory that contains common.json + per-model .json files
     #   - auto_gen: if True and configs missing, auto-write them
     # ------------------------------------------------------------
-    model_list = []  # [] / None -> run all
+    model_list = ["LT_structured", "LT_unstructured", "VRNN", "DSSM", "MC-DO", "BBB", "DeepEns"] 
+    # model_list = ["MC-DO"]
     config_path = Path("configs") / "e1_synthetic"
     auto_gen = True
     save_path = "results"
 
+    # Init
     trainer = Trainer(
         config_path=config_path,
         model_list=model_list,
@@ -1785,16 +2000,8 @@ if __name__ == "__main__":
         save_path=save_path,
     )
 
-    # run_cfgs is a dict: {stem: SimpleNamespace}
-    for stem, args in trainer.run_cfgs.items():
-        print("\n" + "=" * 100)
-        print(f"[RUN] stem={stem} | model_name={getattr(args, 'model_name', None)}")
-        print("=" * 100)
+    # Train
+    ret = trainer.train()
 
-        ret = trainer.train()
 
-        print(f"[DONE] stem={stem}")
-        print(f"  logs       : {ret.logs}")
-        print(f"  test       : {ret.test_metrics}")
-        print(f"  ckpt_path  : {ret.ckpt_path}")
 
