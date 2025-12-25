@@ -1,5 +1,5 @@
 {
   "model_name": "MC-DO",
-  "hidden": 136,
+  "hidden": 60,
   "dropout_p": 0.1
 }

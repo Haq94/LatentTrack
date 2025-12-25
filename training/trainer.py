@@ -57,7 +57,7 @@ from models.predictor_template import predictor_template
 from utils.checkpoint import  save_single
 from utils.weights import WindowWeighter
 from utils.config_loader import load_common, load_model, load_all_models
-from utils.gen_config import make_common, make_bbb, make_mcdo, make_deep_ens, make_dssm, make_vrnn, make_lt_structured, make_lt_unstructured
+from utils.gen_config_e1_synthetic import make_common, make_bbb, make_mcdo, make_deep_ens, make_dssm, make_vrnn, make_lt_structured, make_lt_unstructured
 from utils.model_builders import build_model_from_cfg
 
 from utils.gen_figs import save_update_loss_curve
@@ -209,6 +209,50 @@ class TrainReturn:
     logs: Dict[str, float]
     test_metrics: Dict[str, float]
     ckpt_path: Optional[Path] = None
+
+
+@dataclass
+class BetaSchedule:
+    """
+    KL beta schedule driven by optimizer update steps.
+
+    Usage:
+        sched = BetaSchedule(kind="linear", beta_max=1.0, warmup_updates=200)
+        beta_u = sched(update_step)
+    """
+    kind: str = "constant"     # ["constant","linear","cosine","sigmoid"]
+    beta_max: float = 1.0
+    warmup_updates: int = 0    # number of optimizer steps to reach beta_max
+    beta_min: float = 0.0      # usually 0
+    sigmoid_k: float = 10.0    # steepness for sigmoid
+
+    def __call__(self, update_step: int) -> float:
+        u = int(update_step)
+        if self.kind == "constant" or self.warmup_updates <= 0:
+            return float(self.beta_max)
+
+        # progress in [0,1]
+        p = min(max(u / float(self.warmup_updates), 0.0), 1.0)
+
+        if self.kind == "linear":
+            beta = self.beta_min + (self.beta_max - self.beta_min) * p
+
+        elif self.kind == "cosine":
+            # slow start, smooth finish
+            beta = self.beta_min + (self.beta_max - self.beta_min) * 0.5 * (1.0 - math.cos(math.pi * p))
+
+        elif self.kind == "sigmoid":
+            # centered sigmoid in [0,1]
+            # map p∈[0,1] -> s∈[-1,1]
+            s = 2.0 * p - 1.0
+            # sigmoid squashed to [0,1]
+            q = 1.0 / (1.0 + math.exp(-self.sigmoid_k * s))
+            beta = self.beta_min + (self.beta_max - self.beta_min) * q
+
+        else:
+            raise ValueError(f"Unknown beta schedule kind='{self.kind}'")
+
+        return float(beta)
 
 
 class Trainer:
@@ -841,270 +885,84 @@ class Trainer:
         if save_folder is not None:
             save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(save_folder / "test_metrics_stateful.npz", **out)
+            np.savez_compressed(save_folder / "test_metrics.npz", **out)
 
         return out
 
     # -------------------- Public entrypoint --------------------
 
     def train(self):
-        """Dispatch based on args.model / args.model_name."""
-        for name in self.run_cfgs.keys():
-            if name in ["bbb", "BBB"]:
-                self.train_bbb()
-            elif name in ["dssm", "DSSM"]:
-                self.train_dssm()
-            elif name in ["vrnn", "VRNN"]:
-                self.train_vrnn()
-            elif name in ["deepens", "deep_ensemble", "deep-ensemble", "deepens.", "DeepEns"]:
-                self.train_deep_ensemble()
-            elif name in ["mc-do", "mc_dropout", "mc-dropout", "mcdo", "MC-DO"]:
-                self.train_mc_dropout()
-            elif name in ["lt", "latenttrack", "LT_structured", "LT_unstructured"]:
-                self.train_latenttrack(lt_type=name)
+        """Dispatch based on self.run_cfg.keys()"""
+        results = {}
+        for model_key in self.run_cfgs.keys():
+            if model_key in ["VRNN", "DSSM", "LT_structured", "LT_unstructured"]:
+                out = self.train_stateful(model_key=model_key)
+            elif model_key in ["MC-DO", "DeepEns", "BBB"]:
+                out = self.train_static(model_key=model_key)
             else:
-                raise ValueError(f"Unknown model {name}")
+                raise ValueError(f"Unknown model {model_key}")
+            # Store results
+            results[model_key] = out
+    
+    # ======================= TRAIN STATIC =======================================
+    
+    def train_static(self, model_key: str) -> TrainReturn:
+        """
+        Unified training loop for *static* baselines:
+        - "MC-DO"   (MC Dropout)
+        - "DeepEns" (Deep Ensemble)
+        - "BBB"     (Bayes-by-Backprop)
 
-    # -------------------- Baselines (ported from train_baselines.py) --------------------
+        Uses identical update cadence:
+        - iterate t=1..T
+        - update when (t % stride == 0) or t == T
+        - loss computed on a trailing window of length <= window
+        - window weights from WindowWeighter (computed on detached per-u NLL vector)
+        """
+        if model_key not in self.run_cfgs:
+            raise KeyError(f"Unknown stem '{model_key}'. Available: {list(self.run_cfgs.keys())}")
+        cfg = self.run_cfgs[model_key]
 
-    def train_bbb(self) -> TrainReturn:
-        cfg = self.run_cfgs["BBB"]
+        model_name = str(getattr(cfg, "model_name", model_key))
+        if model_name not in ("MC-DO", "DeepEns", "BBB"):
+            raise ValueError(f"train_static_baseline only supports MC-DO/DeepEns/BBB, got model_name={model_name}")
+
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        seed = cfg.seed
-        _seed_all(cfg.seed)
-
-        save_path = self.save_path
-        if save_path is not None:
-            experiment = cfg.experiment
-            model_name = "BBB"
-            save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
-        else:
-            save_folder = None
-
-        # x_seq, y_seq = self.materialize_stream()
-        # x_seq = x_seq.to(device)
-        # y_seq = y_seq.to(device)
-        # T = x_seq.shape[0]
-
-        model = build_model_from_cfg(self.model_dict["BBB"]).to(device)
-        # model = BBBMLP(in_dim=1, hidden=cfg.hidden, out_dim=1).to(device)
-        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
-
-        K = cfg.K_train
-        W = cfg.window
-        S = cfg.stride
-        N_t = cfg.N_t
-
-        weighter = WindowWeighter(
-            weighting=getattr(cfg, "weighting", "uniform"),
-            recency_lambda=getattr(cfg, "recency_lambda", 1.0),
-            surprise_alpha=getattr(cfg, "surprise_alpha", 1.0),
-            ema_alpha=getattr(cfg, "ema_alpha", 0.9),
-        )
-
-        last_logs: Dict[str, float] = {}
-        trace = {"step": [], "loss": [], "nll": [], "kl": [], "elbo": []}
-        update_step = 0
-
-
-        # DELETE ====================================================================================
-        # with torch.no_grad():
-        #     mu_w_prev = model.l1.mu_w.clone()
-        # ===========================================================================================
-
-        for ep in range(1, cfg.epochs + 1):
-            x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
-            x_seq = x_seq.to(device)
-            y_seq = y_seq.to(device)
-            T = x_seq.shape[0]
-
-            # DELETE ========================================================================
-            # with torch.no_grad():
-            #     delta = (model.l1.mu_w - mu_w_prev).abs().mean().item()
-            #     print(f"Δmu_w: {delta:.3e}")
-            #     mu_w_prev.copy_(model.l1.mu_w)
-            # ===============================================================================
-
-            model.train()
-            weighter.reset()
-            logs: Dict[str, float] = {"nll": 0.0, "kl": 0.0, "elbo": 0.0}
-            n = 0
-
-            for t in range(T):
-                end = t + 1
-                do_update = (end % S == 0) or (end == T)
-                if not do_update:
-                    continue
-
-                start = max(0, end - W)
-                L = end - start
-                if L <= 0:
-                    continue
-
-                nlls: List[torch.Tensor] = []
-                elbos: List[torch.Tensor] = []
-                kls: List[torch.Tensor] = []
-
-                for u in range(start, end):
-                    x_u = x_seq[u : u + 1]
-                    y_u = y_seq[u : u + 1]
-
-                    mu_u, logvar_u, kl_u = model(x=x_u, K=K)
-                    var_u = torch.exp(logvar_u).clamp_min(1e-12)  # or eps from args
-                    nll_u = 0.5 * (
-                        math.log(2 * math.pi)
-                        + torch.log(var_u)                         # == logvar_u after clamp
-                        + (y_u - mu_u).pow(2) / var_u)
-                       
-                    # Expect either:
-                    #   (A) nll_u: [K, N_t, D_y]
-                    #   (B) nll_u: [N_t, D_y]   (when K==1 and you didn't keep the K dim)
-                    D_y = model.out_dim if hasattr(model, "out_dim") else y_u.shape[-1]  # or just y_u.shape[-1]
-
-                    if nll_u.dim() == 3 and nll_u.shape[0] == K and nll_u.shape[1] == N_t and nll_u.shape[2] == D_y:
-                        # [K, N_t, D_y] -> scalar: mean over K, sum over N_t and D_y
-                        nll_u = nll_u.sum(dim=-1).sum(dim=1).mean(dim=0)
-
-                    elif nll_u.dim() == 2 and nll_u.shape[0] == N_t and nll_u.shape[1] == D_y:
-                        # [N_t, D_y] -> scalar: sum over N_t and D_y (K implicitly 1)
-                        assert cfg.K_train == 1, f"Got nll_u [N_t,D_y] but args.K={cfg.K}. Shape={tuple(nll_u.shape)}"
-                        nll_u = nll_u.sum(dim=-1).sum(dim=0)
-
-                    else:
-                        raise AssertionError(
-                            f"Unexpected nll_u shape. "
-                            f"Got {tuple(nll_u.shape)}; expected [K,N_t,D_y]=[{cfg.K},{N_t},{D_y}] "
-                            f"or [N_t,D_y]=[{N_t},{D_y}] when K==1."
-                        )
-
-                    if kl_u.dim() == 1:
-                        assert kl_u.shape[0] in (1, N_t), f"kl_u batch mismatch: {tuple(kl_u.shape)} vs N_t={N_t}"
-                        kl_u = kl_u.mean()
-                    else:
-                        assert kl_u.dim() == 0, f"Unexpected kl_u shape: {tuple(kl_u.shape)}"
-
-                    elbo_u = -(nll_u + cfg.beta * kl_u)
-
-                    nlls.append(nll_u)
-                    kls.append(kl_u)
-                    elbos.append(elbo_u)
-
-                    logs["nll"] += float(nll_u.item())
-                    logs["kl"] += float(kl_u.item())
-                    logs["elbo"] += float(elbo_u.item())
-                    n += 1
-
-                nlls_t = torch.stack(nlls, dim=0)  # [L]
-                kls_t = torch.stack(kls, dim=0)  # [L]
-                elbos_t = torch.stack(elbos, dim=0)  # [L]
-
-                w = weighter.compute_weights(nlls_t.detach())
-                den = torch.clamp(w.sum(), min=1e-8)
-                w_norm = (w / den).to(device)
-
-                total_elbo = (w_norm * elbos_t).sum()
-                loss = -total_elbo
-
-                if (update_step % int(getattr(cfg, "print_every", 10)) == 0) or (end == T):
-                    nll_u_mean = float(torch.stack(nlls).mean().item()) if len(nlls) else float("nan")
-                    kl_u_mean  = float(torch.stack(kls).mean().item())  if len(kls)  else float("nan")
-                    loss_val   = float(loss.item())
-                    print(
-                        f"[BBB] ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
-                        f"loss={loss_val:.4f} nll={nll_u_mean:.4f} kl={kl_u_mean:.4f}"
-                    )
-
-
-                # --- per-update diagnostics ---
-                trace["step"].append(float(update_step))
-                trace["loss"].append(float(loss.item()))
-                trace["elbo"].append(float(total_elbo.item()))
-
-                # window-avg nll/kl (compute kls alongside nlls)
-                trace["nll"].append(float(nlls_t.mean().item()))
-                # For BBB you already have kl_u each u; just store it in a list too:
-                #   (see tiny edit below)
-                trace["kl"].append(float(kls_t.mean().item()))
-
-                update_step += 1
-
-                opt.zero_grad(set_to_none=True)
-                loss.backward()
-
-                # DELETE THIS =================================================================
-                # with torch.no_grad():
-                #     gnorm = 0.0
-                #     for p in model.parameters():
-                #         if p.grad is not None:
-                #             gnorm += p.grad.norm().item()
-                # print(f"grad_norm={gnorm:.3e}, loss={loss.item():.4f}")
-                # =============================================================================
-
-                if getattr(cfg, "grad_clip", 0.0) > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-                opt.step()
-
-            # DELETE THIS =================================================================
-            # with torch.no_grad():
-            #     delta = (model.l1.mu_w - mu_w_prev).abs().mean().item()
-            # print("Δmu_w:", delta)
-            # mu_w_prev = model.l1.mu_w.detach().clone()
-            # =============================================================================
-
-            for k in logs:
-                logs[k] /= max(1, n)
-            print(f"[BBB][ep {ep}] ELBO {logs['elbo']:.4f} | NLL {logs['nll']:.4f} | KL {logs['kl']:.4f}")
-            last_logs = logs
-
-        if save_folder:
-            save_folder = Path(save_folder)
-            save_folder.mkdir(parents=True, exist_ok=True)
-            model_path = save_folder.joinpath("model.pt")
-            save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates", title="BBB per-update diagnostics")
-            save_single(model_path, model, opt, args=cfg, metrics=last_logs, epoch=cfg.epochs)
-            print(f"[BBB] Saved checkpoint: {save_folder}")
-
-        test_metrics = self.eval_regression(model, save_folder, eval_cfg=cfg)
-        return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
-
-    def train_dssm(self) -> TrainReturn:
-        cfg = self.run_cfgs["DSSM"]
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        seed = cfg.seed
+        seed = int(cfg.seed)
         _seed_all(seed)
 
         save_path = self.save_path
         if save_path is not None:
             experiment = cfg.experiment
-            model_name = "DSSM"
-            save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
+            # keep folder name consistent with your stems
+            save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_key)
         else:
             save_folder = None
 
-        # x_seq, y_seq = self.materialize_stream()
-        # x_seq = x_seq.to(device)
-        # y_seq = y_seq.to(device)
-        # T = x_seq.shape[0]
+        # IMPORTANT: build from the merged run cfg so x_dim/y_dim/N_t are available.
+        # cfg is a SimpleNamespace; build_model_from_cfg expects a dict.
+        model = build_model_from_cfg(vars(cfg)).to(device)
+        opt = torch.optim.Adam(model.parameters(), lr=float(cfg.lr))
 
-        x_dim = cfg.x_dim
-        y_dim = cfg.y_dim
-        z_dim = cfg.z_dim
-        state_dim = cfg.state_dim
-        e_dim = cfg.embed_dim
-        post_hidden_dim = cfg.post_hidden_dim
-        mlp_dim = cfg.mlp_dim
+        K = int(getattr(cfg, "K_train", 1))       # used by MC-DO + BBB; ignored by DeepEns
+        W = int(cfg.window)
+        S = int(cfg.stride)
+        N_t = int(cfg.N_t)
+        
+        # beta schedule config (defaults keep old behavior)
+        beta_kind = str(getattr(cfg, "beta_scheduler", "constant")).lower()
+        beta_max  = float(getattr(cfg, "beta_max", 1.0))  # keep cfg.beta as "beta_max"
+        warmup_updates = int(getattr(cfg, "beta_warmup_update", 0))
+        beta_min = float(getattr(cfg, "beta_min", 0.0))
+        sigmoid_k = float(getattr(cfg, "beta_sigmoid_k", 10.0))
 
-        model = build_model_from_cfg(self.model_dict["DSSM"]).to(device)
-
-        # model = DSSM(x_dim=x_dim, y_dim=y_dim, h_dim=state_dim,
-        #               z_dim=z_dim, e_dim=e_dim, hidden_dim=mlp_dim, post_hidden_dim=post_hidden_dim,).to(device)
-
-        # model = DSSM(x_dim=1, y_dim=1, h_dim=cfg.state_dim, z_dim=cfg.z_dim).to(device)
-        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
-
-        W = cfg.window
-        S = cfg.stride
-        beta = float(getattr(cfg, "beta", 1.0))
+        beta_scheduler = BetaSchedule(
+            kind=beta_kind,
+            beta_max=beta_max,
+            warmup_updates=warmup_updates,
+            beta_min=beta_min,
+            sigmoid_k=sigmoid_k,
+        )
 
         weighter = WindowWeighter(
             weighting=getattr(cfg, "weighting", "uniform"),
@@ -1113,384 +971,28 @@ class Trainer:
             ema_alpha=getattr(cfg, "ema_alpha", 0.9),
         )
 
-        K_train = int(getattr(cfg, "K_elbo", getattr(cfg, "K", 1)))
-
-        last_logs: Dict[str, float] = {}
-        trace = {"step": [], "loss": [], "nll": [], "kl": []}
-        update_step = 0
-
-        for ep in range(1, cfg.epochs + 1):
-            model.train()
-            weighter.reset()
-
-            x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
-            x_seq = x_seq.to(device)
-            y_seq = y_seq.to(device)
-            T = x_seq.shape[0]
-
-            logs: Dict[str, float] = {"nll": 0.0, "kl": 0.0, "loss": 0.0}
-            n = 0
-
-            for t in range(T):
-                end = t + 1
-                do_update = (end % S == 0) or (end == T)
-                if not do_update:
-                    continue
-
-                start = max(0, end - W)
-                L = end - start
-                if L <= 0:
-                    continue
-
-                # -------------------------------
-                # 1) recompute h_start (no grad)
-                # -------------------------------
-                with torch.no_grad():
-                    h_prefix = model.init_state(batch_size=1, device=device)
-                    for u in range(start):
-                        x_u = x_seq[u : u + 1]
-                        y_u = y_seq[u : u + 1]
-                        h_prefix = model.update_state(h_prev=h_prefix, x_t=x_u, y_t=y_u, K=1)
-
-                # -------------------------------
-                # 2) training pass over window
-                # -------------------------------
-                h = h_prefix
-                losses_u: List[torch.Tensor] = []
-                nlls_u: List[float] = []
-                kls_u: List[float] = []
-
-                for u in range(start, end):
-                    x_u = x_seq[u : u + 1]
-                    y_u = y_seq[u : u + 1]
-
-                    loss_u, stats_u, h = model.elbo_step(
-                        h_prev=h,
-                        x_t=x_u,
-                        y_t=y_u,
-                        beta=beta,
-                        K=K_train,
-                    )
-                    losses_u.append(loss_u)
-                    nlls_u.append(float(stats_u.get("nll", 0.0)))
-                    kls_u.append(float(stats_u.get("kl", 0.0)))
-
-                    logs["nll"] += float(stats_u.get("nll", 0.0))
-                    logs["kl"] += float(stats_u.get("kl", 0.0))
-                    logs["loss"] += float(loss_u.item())
-                    n += 1
-
-                # weights from per-step nll (shape [L])
-                nlls_t = torch.as_tensor(nlls_u, device=device, dtype=torch.float32)
-                w = weighter.compute_weights(nlls_t.detach())
-                w = w / torch.clamp(w.sum(), min=1e-8)  # normalized weights
-
-                losses_t = torch.stack(losses_u, dim=0)  # [L]
-                loss = (w * losses_t).sum()
-
-                # ---- progress print (once per update) ----
-                if (update_step % int(getattr(cfg, "print_every", 10)) == 0) or (end == T):
-                    nll_u_mean = float(np.mean(nlls_u)) if len(nlls_u) else float("nan")
-                    kl_u_mean  = float(np.mean(kls_u))  if len(kls_u)  else float("nan")
-                    loss_val   = float(loss.item())
-                    print(
-                        f"[DSSM] "
-                        f"ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
-                        f"loss={loss_val:.4f} nll={nll_u_mean:.4f} kl={kl_u_mean:.4f}"
-                    )
-
-                trace["step"].append(float(update_step))
-                trace["loss"].append(float(loss.item()))
-                trace["nll"].append(float(np.mean(nlls_u) if len(nlls_u) else 0.0))
-                trace["kl"].append(float(np.mean(kls_u) if len(kls_u) else 0.0))
-                update_step += 1
-
-                opt.zero_grad(set_to_none=True)
-                loss.backward()
-                if getattr(cfg, "grad_clip", 0.0) > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-                opt.step()
-
-            for k in logs:
-                logs[k] /= max(1, n)
-            print(f"[DSSM][ep {ep}] Loss {logs['loss']:.4f} | NLL {logs['nll']:.4f} | KL {logs['kl']:.4f}")
-            last_logs = logs
-
-        if save_folder:
-            save_folder = Path(save_folder)
-            save_folder.mkdir(parents=True, exist_ok=True)
-            model_path = save_folder.joinpath("model.pt")
-            save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates", title="<MODEL> per-update diagnostics")
-            save_single(model_path, model, opt, args=cfg, metrics=last_logs, epoch=cfg.epochs)
-            print(f"[DSSM] Saved checkpoint: {save_folder}")
-
-        test_metrics = self.eval_regression_stateful(model, save_folder, eval_cfg=cfg)
-        return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
-
-
-    def train_vrnn(self) -> TrainReturn:
-        cfg = self.run_cfgs["VRNN"]
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        seed = cfg.seed
-        _seed_all(seed)
-
-        save_path = self.save_path
-        if save_path is not None:
-            experiment = cfg.experiment
-            model_name = "VRNN"
-            save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
-        else:
-            save_folder = None
-
-        # x_seq, y_seq = self.materialize_stream()
-        # x_seq = x_seq.to(device)
-        # y_seq = y_seq.to(device)
-        # T = x_seq.shape[0]
-
-        x_dim = cfg.x_dim
-        y_dim = cfg.y_dim
-        h_dim = cfg.state_dim
-        z_dim = cfg.z_dim
-        latent_dim = cfg.latent_dim
-        hidden_dim = cfg.hidden_dim
-
-        model = build_model_from_cfg(self.model_dict["VRNN"]).to(device)
-        # model = VRNN(x_dim=x_dim, y_dim=y_dim, h_dim=h_dim, z_dim=z_dim, latent_dim=latent_dim, hidden_dim=hidden_dim).to(device)
-
-        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
-
-        W = cfg.window
-        S = cfg.stride
-        beta = float(getattr(cfg, "beta", 1.0))
-
-        weighter = WindowWeighter(
-            weighting=getattr(cfg, "weighting", "uniform"),
-            recency_lambda=getattr(cfg, "recency_lambda", 1.0),
-            surprise_alpha=getattr(cfg, "surprise_alpha", 1.0),
-            ema_alpha=getattr(cfg, "ema_alpha", 0.9),
-        )
-
-        K_train = int(getattr(cfg, "K_elbo", getattr(cfg, "K", 1)))
-
-        # # DELETE ============================================================
-        # with torch.no_grad():
-        #     prev_params = {n: p.clone() for n, p in model.named_parameters()}
-        # # ===================================================================
-
-        last_logs: Dict[str, float] = {}
-        trace = {"step": [], "loss": [], "nll": [], "kl": []}
-        update_step = 0
-
-        for ep in range(1, cfg.epochs + 1):
-            model.train()
-            weighter.reset()
-
-            x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
-            x_seq = x_seq.to(device)
-            y_seq = y_seq.to(device)
-            T = x_seq.shape[0]
-
-            logs: Dict[str, float] = {"nll": 0.0, "kl": 0.0, "loss": 0.0}
-            n = 0
-
-            for t in range(T):
-                end = t + 1
-                do_update = (end % S == 0) or (end == T)
-                if not do_update:
-                    continue
-
-                start = max(0, end - W)
-                L = end - start
-                if L <= 0:
-                    continue
-
-                # -------------------------------
-                # 1) recompute h_start (no grad)
-                # -------------------------------
-                with torch.no_grad():
-                    h_prefix = model.init_state(batch_size=1, device=device)
-                    for u in range(start):
-                        x_u = x_seq[u : u + 1]
-                        y_u = y_seq[u : u + 1]
-                        # Just advance the state; no need to compute a loss here.
-                        h_prefix = model.update_state(h_prev=h_prefix, x_t=x_u, y_t=y_u, K=1)
-
-                # -------------------------------
-                # 2) training pass over window
-                # -------------------------------
-                h = h_prefix
-                losses_u: List[torch.Tensor] = []
-                nlls_u: List[float] = []
-                kls_u: List[float] = []
-
-                for u in range(start, end):
-                    x_u = x_seq[u : u + 1]
-                    y_u = y_seq[u : u + 1]
-
-                    loss_u, stats_u, h = model.elbo_step(
-                        h_prev=h,
-                        x_t=x_u,
-                        y_t=y_u,
-                        beta=beta,
-                        K=K_train,
-                    )
-                    losses_u.append(loss_u)
-                    nlls_u.append(float(stats_u.get("nll", 0.0)))
-                    kls_u.append(float(stats_u.get("kl", 0.0)))
-
-                    logs["nll"] += float(stats_u.get("nll", 0.0))
-                    logs["kl"] += float(stats_u.get("kl", 0.0))
-                    logs["loss"] += float(loss_u.item())
-                    n += 1
-
-                # weights from per-step nll (shape [L])
-                nlls_t = torch.as_tensor(nlls_u, device=device, dtype=torch.float32)
-                w = weighter.compute_weights(nlls_t.detach())
-                w = w / torch.clamp(w.sum(), min=1e-8)  # normalized weights on device
-
-                losses_t = torch.stack(losses_u, dim=0)  # [L]
-                loss = (w * losses_t).sum()
-
-                if (update_step % int(getattr(cfg, "print_every", 10)) == 0) or (end == T):
-                    nll_u_mean = float(np.mean(nlls_u)) if len(nlls_u) else float("nan")
-                    kl_u_mean  = float(np.mean(kls_u))  if len(kls_u)  else float("nan")
-                    loss_val   = float(loss.item())
-                    print(
-                        f"[VRNN] "
-                        f"ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
-                        f"loss={loss_val:.4f} nll={nll_u_mean:.4f} kl={kl_u_mean:.4f}"
-                    )
-
-                trace["step"].append(float(update_step))
-                trace["loss"].append(float(loss.item()))
-                trace["nll"].append(float(np.mean(nlls_u) if len(nlls_u) else 0.0))
-                trace["kl"].append(float(np.mean(kls_u) if len(kls_u) else 0.0))
-                update_step += 1
-
-                opt.zero_grad(set_to_none=True)
-                loss.backward()
-                if getattr(cfg, "grad_clip", 0.0) > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-                opt.step()
-
-            # # DELETE =======================================================
-            # with torch.no_grad():
-            #     delta = 0.0
-            #     for m, p in model.named_parameters():
-            #         delta += (p - prev_params[m]).abs().mean().item()
-            #         prev_params[m].copy_(p)
-            #     print(f"[VRNN][ep {ep}] mean |Δθ| = {delta:.3e}")
-            # # ===============================================================
-
-            for k in logs:
-                logs[k] /= max(1, n)
-            print(f"[VRNN][ep {ep}] Loss {logs['loss']:.4f} | NLL {logs['nll']:.4f} | KL {logs['kl']:.4f}")
-            last_logs = logs
-
-        if save_folder:
-            save_folder = Path(save_folder)
-            save_folder.mkdir(parents=True, exist_ok=True)
-            model_path = save_folder.joinpath("model.pt")
-            save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates", title="<MODEL> per-update diagnostics")
-            save_single(model_path, model, opt, args=cfg, metrics=last_logs, epoch=cfg.epochs)
-            print(f"[VRNN] Saved checkpoint: {save_folder}")
-
-        test_metrics = self.eval_regression_stateful(model, save_folder, eval_cfg=cfg)
-        return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
-
-
-    def train_deep_ensemble(self) -> TrainReturn:
-        cfg = self.run_cfgs["DeepEns"]
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        seed = cfg.seed
-        _seed_all(seed)
-
-        save_path = self.save_path
-        if save_path is not None:
-            experiment = cfg.experiment
-            model_name = "DeepEnsemble"
-            save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
-        else:
-            save_folder = None
-
-        # x_seq, y_seq = self.materialize_stream()
-        # x_seq = x_seq.to(device)  # (T, N_t, D_x) in your new stream
-        # y_seq = y_seq.to(device)  # (T, N_t, D_y)
-        # T = x_seq.shape[0]
-
-        # Each member outputs concatenated (mu, logvar): out_dim = 2*D_y
-        # For E1 D_y=1 so out_dim=2 is correct.
-
-        model = build_model_from_cfg(self.model_dict["DeepEns"]).to(device)
-        # def ctor():
-        #     return MLP(in_dim=1, hidden=cfg.hidden, out_dim=2, dropout_p=0.0)
-
-        # model = DeepEnsemble(ctor, M=cfg.M).to(device)
-
-        # Single optimizer over ALL members (cleanest + identical to MC-DO structure)
-        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
-
-        W = cfg.window
-        S = cfg.stride
-        N_t = cfg.N_t
-
-        weighter = WindowWeighter(
-            weighting=getattr(cfg, "weighting", "uniform"),
-            recency_lambda=getattr(cfg, "recency_lambda", 1.0),
-            surprise_alpha=getattr(cfg, "surprise_alpha", 1.0),
-            ema_alpha=getattr(cfg, "ema_alpha", 0.9),
-        )
-
-        def _member_nll_scalar(m: nn.Module, x_u: torch.Tensor, y_u: torch.Tensor) -> torch.Tensor:
-            """
-            x_u: (1,N_t,D_x) ; y_u: (1,N_t,D_y)
-            returns scalar NLL = sum_{i=1..N_t} sum_{d=1..D_y} NLL(y|mu,logvar)
-            """
-            x_u = _ensure_BND(x_u)
-            y_u = _ensure_BND(y_u)
-
-            B, N, D_x = x_u.shape
-            _, N2, D_y = y_u.shape
-            assert B == 1 and N == N2, f"x_u {x_u.shape}, y_u {y_u.shape}"
-
-            x2d = x_u.reshape(B * N, D_x)  # (N_t, D_x)
-            y2d = y_u.reshape(B * N, D_y)  # (N_t, D_y)
-
-            out = m(x2d)  # (N_t, 2*D_y)
-            if out.shape[-1] != 2 * D_y:
-                raise AssertionError(f"Expected member out_dim={2*D_y}, got {tuple(out.shape)}")
-
-            mu, logvar = torch.chunk(out, 2, dim=-1)  # (N_t,D_y) each
-
-            # stability (optional but safe)
-            # logvar = logvar.clamp(min=-20.0, max=20.0)
-
-            var = torch.exp(logvar).clamp_min(1e-12)
-
-            nll_mat = 0.5 * (
-                math.log(2 * math.pi)
-                + torch.log(var)
-                + (y2d - mu).pow(2) / var
-            )  # (N_t, D_y)
-
-            # scalar per time step u
-            return nll_mat.sum(dim=-1).sum(dim=0)
-
+        # ----------------- bookkeeping -----------------
         last_logs: Dict[str, float] = {}
         trace = {"step": [], "loss": [], "nll": []}
+        if model_name == "BBB":
+            trace.update({"kl": [], "elbo": []})
+
         update_step = 0
 
-        for ep in range(1, cfg.epochs + 1):
-            model.train()
-            weighter.reset()
-
+        for ep in range(1, int(cfg.epochs) + 1):
             x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
             x_seq = x_seq.to(device)
             y_seq = y_seq.to(device)
             T = x_seq.shape[0]
 
+            model.train()
+            weighter.reset()
+
             logs: Dict[str, float] = {"nll": 0.0}
-            n = 0  # number of u's processed (same as MC-DO)
+            if model_name == "BBB":
+                logs.update({"kl": 0.0, "elbo": 0.0})
+
+            n = 0  # counts number of u's processed (matches your other static loops)
 
             for t in range(T):
                 end = t + 1
@@ -1503,321 +1005,245 @@ class Trainer:
                 if L <= 0:
                     continue
 
-                # 1) build per-u ensemble-averaged NLLs (WITH grad)
-                nlls: List[torch.Tensor] = []  # length L, each scalar tensor
+                # collect per-u scalars WITH grad
+                nlls: List[torch.Tensor] = []
+                kls: List[torch.Tensor] = []      # BBB only
+                elbos: List[torch.Tensor] = []    # BBB only
 
                 for u in range(start, end):
-                    x_u = x_seq[u : u + 1]
-                    y_u = y_seq[u : u + 1]
+                    x_u = x_seq[u : u + 1]  # (1,N_t,Dx)
+                    y_u = y_seq[u : u + 1]  # (1,N_t,Dy)
 
-                    # per-member scalar NLLs (each has grad)
-                    nll_members_u = []
-                    for m in model.members:
-                        nll_members_u.append(_member_nll_scalar(m, x_u, y_u))
+                    if model_name == "DeepEns":
+                        K_eff = int(getattr(model, "M", K))   # for DeepEns, "K" is really M
+                        mu_u, logvar_u = model(x=x_u, K=K_eff)
 
-                    # average across members (this is the ensemble analogue of MC-DO averaging across K)
-                    nll_u = torch.stack(nll_members_u, dim=0).mean(dim=0)  # scalar tensor (grad-enabled)
+                        var_u = torch.exp(logvar_u).clamp_min(1e-12)
+                        nll_u = 0.5 * (
+                            math.log(2 * math.pi)
+                            + torch.log(var_u)
+                            + (y_u - mu_u).pow(2) / var_u
+                        )
+
+                        D_y = model.out_dim if hasattr(model, "out_dim") else y_u.shape[-1]
+                        # expect (K_eff, N_t, D_y)
+                        if nll_u.dim() == 3 and nll_u.shape[0] == K_eff and nll_u.shape[1] == N_t and nll_u.shape[2] == D_y:
+                            nll_u = nll_u.sum(dim=-1).sum(dim=1).mean(dim=0)  # scalar
+                        else:
+                            raise AssertionError(f"Unexpected nll_u shape for DeepEns. Got {tuple(nll_u.shape)}")
+
+                    elif model_name == "MC-DO":
+                        mu_u, logvar_u = model(x=x_u, K=K)
+                        var_u = torch.exp(logvar_u).clamp_min(1e-12)
+                        nll_u = 0.5 * (
+                            math.log(2 * math.pi)
+                            + torch.log(var_u)
+                            + (y_u - mu_u).pow(2) / var_u
+                        )
+
+                        D_y = model.out_dim if hasattr(model, "out_dim") else y_u.shape[-1]
+                        if nll_u.dim() == 3 and nll_u.shape[0] == K and nll_u.shape[1] == N_t and nll_u.shape[2] == D_y:
+                            nll_u = nll_u.sum(dim=-1).sum(dim=1).mean(dim=0)  # scalar
+                        elif nll_u.dim() == 2 and nll_u.shape[0] == N_t and nll_u.shape[1] == D_y:
+                            assert K == 1, f"Got nll_u [N_t,D_y] but K_train={K}. Shape={tuple(nll_u.shape)}"
+                            nll_u = nll_u.sum(dim=-1).sum(dim=0)  # scalar
+                        else:
+                            raise AssertionError(
+                                f"Unexpected nll_u shape for MC-DO. Got {tuple(nll_u.shape)}; "
+                                f"expected [{K},{N_t},{D_y}] or [{N_t},{D_y}] when K==1."
+                            )
+
+                    else:
+                        # BBB
+                        mu_u, logvar_u, kl_u = model(x=x_u, K=K)
+                        var_u = torch.exp(logvar_u).clamp_min(1e-12)
+                        nll_u = 0.5 * (
+                            math.log(2 * math.pi)
+                            + torch.log(var_u)
+                            + (y_u - mu_u).pow(2) / var_u
+                        )
+
+                        D_y = model.out_dim if hasattr(model, "out_dim") else y_u.shape[-1]
+                        if nll_u.dim() == 3 and nll_u.shape[0] == K and nll_u.shape[1] == N_t and nll_u.shape[2] == D_y:
+                            nll_u = nll_u.sum(dim=-1).sum(dim=1).mean(dim=0)  # scalar
+                        elif nll_u.dim() == 2 and nll_u.shape[0] == N_t and nll_u.shape[1] == D_y:
+                            assert K == 1, f"Got nll_u [N_t,D_y] but K_train={K}. Shape={tuple(nll_u.shape)}"
+                            nll_u = nll_u.sum(dim=-1).sum(dim=0)  # scalar
+                        else:
+                            raise AssertionError(
+                                f"Unexpected nll_u shape for BBB. Got {tuple(nll_u.shape)}; "
+                                f"expected [{K},{N_t},{D_y}] or [{N_t},{D_y}] when K==1."
+                            )
+
+                        # kl_u should be scalar in your BBBMLP; handle robustly anyway
+                        if kl_u.dim() == 1:
+                            kl_u = kl_u.mean()
+                        else:
+                            assert kl_u.dim() == 0, f"Unexpected kl_u shape: {tuple(kl_u.shape)}"
+
+                        
+                        beta_u = beta_scheduler(update_step)
+                        elbo_u = -(nll_u + beta_u * kl_u)
+
+                        kls.append(kl_u)
+                        elbos.append(elbo_u)
+
+                        logs["kl"] += float(kl_u.item())
+                        logs["elbo"] += float(elbo_u.item())
+
                     nlls.append(nll_u)
-
                     logs["nll"] += float(nll_u.item())
                     n += 1
 
                 nlls_t = torch.stack(nlls, dim=0)  # (L,) grad-enabled
 
-                # 2) weights computed from detached vector (identical to MC-DO)
+                # compute weights from detached nll vector (identical to your current loops)
                 w = weighter.compute_weights(nlls_t.detach())
                 den = torch.clamp(w.sum(), min=1e-8)
                 w_norm = (w / den).to(device)
 
-                # 3) weighted loss (grad flows into members through nlls_t only)
-                loss = (w_norm * nlls_t).sum()
+                if model_name == "BBB":
+                    kls_t = torch.stack(kls, dim=0)     # (L,) scalars
+                    # loss is negative ELBO: sum w*(nll + beta*kl)
+                    loss = (w_norm * (nlls_t + beta_u * kls_t)).sum()
+                else:
+                    loss = (w_norm * nlls_t).sum()
 
+                # logging/trace (per update)
                 if (update_step % int(getattr(cfg, "print_every", 10)) == 0) or (end == T):
-                    nll_u_mean = float(np.mean(nlls_u)) if len(nlls_u) else float("nan")
-                    loss_val   = float(loss.item())
-                    print(
-                        f"[DeepEns] "
-                        f"ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
-                        f"loss={loss_val:.4f} nll={nll_u_mean:.4f}"
-                    )
-
-                trace["step"].append(float(update_step))
-                trace["loss"].append(float(loss.item()))
-                trace["nll"].append(float(nlls_t.mean().item()))
-                update_step += 1
-
-                opt.zero_grad(set_to_none=True)
-                loss.backward()
-                if getattr(cfg, "grad_clip", 0.0) > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-                opt.step()
-                # print(f"Δθ_mean_abs={((torch.cat([p.detach().flatten() for p in model.parameters()]) - getattr(model,'_prev_theta', torch.cat([p.detach().flatten() for p in model.parameters()]))).abs().mean().item()):.3e}"); model._prev_theta = torch.cat([p.detach().flatten() for p in model.parameters()]).clone()
-
-
-            for k in logs:
-                logs[k] /= max(1, n)
-            print(f"[DeepEns][ep {ep}] NLL {logs['nll']:.4f}")
-            last_logs = logs
-
-        if save_folder:
-            save_folder = Path(save_folder)
-            save_folder.mkdir(parents=True, exist_ok=True)
-            model_path = save_folder.joinpath("model.pt")
-            save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates", title="DeepEns per-update diagnostics")
-            save_single(model_path, model, opt, args=cfg, metrics=last_logs, epoch=cfg.epochs)
-            print(f"[DeepEns] Saved checkpoint: {save_folder}")
-
-        # unified eval (requires DeepEnsemble.predict to return (mu_samps, logvar_samps))
-        test_metrics = self.eval_regression(model, save_folder, eval_cfg=cfg)
-        return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
-
-
-
-    def train_mc_dropout(self) -> TrainReturn:
-        cfg = self.run_cfgs["MC-DO"]
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        seed = cfg.seed
-        _seed_all(seed)
-
-        save_path = self.save_path
-        if save_path is not None:
-            experiment = cfg.experiment
-            model_name = "MC-DO"
-            save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
-        else:
-            save_folder = None
-
-        # x_seq, y_seq = self.materialize_stream()
-        # x_seq = x_seq.to(device)
-        # y_seq = y_seq.to(device)
-        # T = x_seq.shape[0]
-
-        model = build_model_from_cfg(self.model_dict["MC-DO"]).to(device)
-        # base = MLP(in_dim=1, hidden=cfg.hidden, out_dim=2, dropout_p=cfg.dropout_p).to(device)
-        # model = MCDropoutNet(base, p=cfg.dropout_p).to(device)
-        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
-
-        K = cfg.K_train
-        W = cfg.window
-        S = cfg.stride
-        N_t = cfg.N_t
-
-        weighter = WindowWeighter(
-            weighting=getattr(cfg, "weighting", "uniform"),
-            recency_lambda=getattr(cfg, "recency_lambda", 1.0),
-            surprise_alpha=getattr(cfg, "surprise_alpha", 1.0),
-            ema_alpha=getattr(cfg, "ema_alpha", 0.9),
-        )
-
-        last_logs: Dict[str, float] = {}
-        trace = {"step": [], "loss": [], "nll": []}
-        update_step = 0
-
-
-        # DELETE ====================================================================================
-        # with torch.no_grad():
-        #     mu_w_prev = model.l1.mu_w.clone()
-        # ===========================================================================================
-
-        for ep in range(1, cfg.epochs + 1):
-            x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
-            x_seq = x_seq.to(device)
-            y_seq = y_seq.to(device)
-            T = x_seq.shape[0]
-
-            # DELETE ========================================================================
-            # with torch.no_grad():
-            #     delta = (model.l1.mu_w - mu_w_prev).abs().mean().item()
-            #     print(f"Δmu_w: {delta:.3e}")
-            #     mu_w_prev.copy_(model.l1.mu_w)
-            # ===============================================================================
-
-            model.train()
-            weighter.reset()
-            logs: Dict[str, float] = {"nll": 0.0}
-            n = 0
-
-            for t in range(T):
-                end = t + 1
-                do_update = (end % S == 0) or (end == T)
-                if not do_update:
-                    continue
-
-                start = max(0, end - W)
-                L = end - start
-                if L <= 0:
-                    continue
-
-                nlls: List[torch.Tensor] = []
-
-                for u in range(start, end):
-                    x_u = x_seq[u : u + 1]
-                    y_u = y_seq[u : u + 1]
-
-                    mu_u, logvar_u = model(x=x_u, K=K)
-                    var_u = torch.exp(logvar_u).clamp_min(1e-12)  # or eps from args
-                    nll_u = 0.5 * (
-                        math.log(2 * math.pi)
-                        + torch.log(var_u)                         # == logvar_u after clamp
-                        + (y_u - mu_u).pow(2) / var_u)
-                       
-                    # Expect either:
-                    #   (A) nll_u: [K, N_t, D_y]
-                    #   (B) nll_u: [N_t, D_y]   (when K==1 and you didn't keep the K dim)
-                    D_y = model.out_dim if hasattr(model, "out_dim") else y_u.shape[-1]  # or just y_u.shape[-1]
-
-                    if nll_u.dim() == 3 and nll_u.shape[0] == K and nll_u.shape[1] == N_t and nll_u.shape[2] == D_y:
-                        # [K, N_t, D_y] -> scalar: mean over K, sum over N_t and D_y
-                        nll_u = nll_u.sum(dim=-1).sum(dim=1).mean(dim=0)
-
-                    elif nll_u.dim() == 2 and nll_u.shape[0] == N_t and nll_u.shape[1] == D_y:
-                        # [N_t, D_y] -> scalar: sum over N_t and D_y (K implicitly 1)
-                        assert cfg.K_train == 1, f"Got nll_u [N_t,D_y] but args.K={cfg.K}. Shape={tuple(nll_u.shape)}"
-                        nll_u = nll_u.sum(dim=-1).sum(dim=0)
-
+                    nll_u_mean = float(nlls_t.mean().item())
+                    if model_name == "BBB":
+                        kl_u_mean = float(torch.stack(kls).mean().item()) if len(kls) else float("nan")
+                        elbo_u_mean = float(torch.stack(elbos).mean().item()) if len(elbos) else float("nan")
+                        print(
+                            f"[{model_key}] ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
+                            f"loss={float(loss.item()):.4f} nll={nll_u_mean:.4f} kl={kl_u_mean:.4f} elbo={elbo_u_mean:.4f}"
+                        )
                     else:
-                        raise AssertionError(
-                            f"Unexpected nll_u shape. "
-                            f"Got {tuple(nll_u.shape)}; expected [K,N_t,D_y]=[{cfg.K},{N_t},{D_y}] "
-                            f"or [N_t,D_y]=[{N_t},{D_y}] when K==1."
+                        print(
+                            f"[{model_key}] ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
+                            f"loss={float(loss.item()):.4f} nll={nll_u_mean:.4f}"
                         )
 
-                    nlls.append(nll_u)
-
-                    logs["nll"] += float(nll_u.item())
-                    n += 1
-
-                nlls_t = torch.stack(nlls, dim=0)  # [L]
-
-                w = weighter.compute_weights(nlls_t.detach())
-                den = torch.clamp(w.sum(), min=1e-8)
-                w_norm = (w / den).to(device)
-
-                loss = (w_norm * nlls_t).sum()
-
-                if (update_step % int(getattr(cfg, "print_every", 10)) == 0) or (end == T):
-                    nll_u_mean = float(torch.stack(nlls).mean().item()) if len(nlls) else float("nan")
-                    loss_val   = float(loss.item())
-                    print(
-                        f"[MC-DO] ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
-                        f"loss={loss_val:.4f} nll={nll_u_mean:.4f}"
-                    )
-
                 trace["step"].append(float(update_step))
                 trace["loss"].append(float(loss.item()))
                 trace["nll"].append(float(nlls_t.mean().item()))
+                if model_name == "BBB":
+                    trace["kl"].append(float(torch.stack(kls).mean().item()))
+                    trace["elbo"].append(float(torch.stack(elbos).mean().item()))
                 update_step += 1
 
-
+                # optimize
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
-
-                # DELETE THIS =================================================================
-                # with torch.no_grad():
-                #     gnorm = 0.0
-                #     for p in model.parameters():
-                #         if p.grad is not None:
-                #             gnorm += p.grad.norm().item()
-                # print(f"grad_norm={gnorm:.3e}, loss={loss.item():.4f}")
-                # =============================================================================
-
-                if getattr(cfg, "grad_clip", 0.0) > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+                if float(getattr(cfg, "grad_clip", 0.0)) > 0:
+                    nn.utils.clip_grad_norm_(model.parameters(), float(cfg.grad_clip))
                 opt.step()
 
-            # DELETE THIS =================================================================
-            # with torch.no_grad():
-            #     delta = (model.l1.mu_w - mu_w_prev).abs().mean().item()
-            # print("Δmu_w:", delta)
-            # mu_w_prev = model.l1.mu_w.detach().clone()
-            # =============================================================================
-
+            # epoch logs
             for k in logs:
                 logs[k] /= max(1, n)
-            print(f"[MC-DO][ep {ep}] NLL {logs['nll']:.4f}")
+
+            if model_name == "BBB":
+                print(f"[{model_key}][ep {ep}] NLL {logs['nll']:.4f} | KL {logs['kl']:.4f} | ELBO {logs['elbo']:.4f}")
+            else:
+                print(f"[{model_key}][ep {ep}] NLL {logs['nll']:.4f}")
+
             last_logs = logs
 
+        # save
         if save_folder:
             save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
             model_path = save_folder.joinpath("model.pt")
-            save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates", title="MC-DO per-update diagnostics")
-            save_single(model_path, model, opt, args=cfg, metrics=last_logs, epoch=cfg.epochs)
-            print(f"[MC-DO] Saved checkpoint: {save_folder}")
+            save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates",
+                                title=f"{model_key} per-update diagnostics")
+            save_single(model_path, model, opt, args=cfg, metrics=last_logs, epoch=int(cfg.epochs))
+            print(f"[{model_key}] Saved checkpoint: {save_folder}")
 
         test_metrics = self.eval_regression(model, save_folder, eval_cfg=cfg)
         return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
 
-    # -------------------- LatentTrack --------------------
 
-    def train_latenttrack(self, lt_type: str) -> TrainReturn:
-        cfg = self.run_cfgs.get(lt_type) 
+    # ======================= TRAIN STATEFUL =====================================
+    
+    def train_stateful(self, model_key: str) -> TrainReturn:
+        """
+        One training loop for ALL stateful models, with 3 styles:
+        - "exact":  rolling-window recompute each stride update (your current LT-style)
+        - "chunk":  TBPTT inside a window, optimizer steps every S (Algorithm 3)
+        - "approx": micro-steps every S + window-end TBPTT replay (Algorithm 4)
+
+        Expected model API:
+        init_state(batch_size, device) -> h
+        update_state(h_prev, x_t, y_t, K=1) -> h_next
+        elbo_step(h_prev, x_t, y_t, beta, K) -> (loss, stats, h_next)
+        """
+        cfg = self.run_cfgs.get(model_key)
+        if cfg is None:
+            raise KeyError(f"run_cfgs has no entry for model_key='{model_key}'")
+
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        seed = cfg.seed
+        seed = int(getattr(cfg, "seed", 0))
         _seed_all(seed)
 
+        # ---------------- save folder ----------------
+        save_path = getattr(self, "save_path", None)
+        experiment = getattr(cfg, "experiment", "experiment")
+        model_name = str(getattr(cfg, "model_name", model_key))
+
         structured = bool(getattr(cfg, "structured", False))
-        save_path = self.save_path
         if save_path is not None:
-            experiment = cfg.experiment
-            model_name = "LT"
-            save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_name)
-            save_folder = save_folder + "_structured" if structured else save_folder + "_unstructured"
+            save_folder = os.path.join(save_path, experiment, f"seed_{seed}", model_name)
+            # keep LT naming if you want it:
+            if "LT" in model_name.upper() or "LATENTTRACK" in model_name.lower() or hasattr(cfg, "structured"):
+                save_folder = save_folder + ("_structured" if structured else "_unstructured")
         else:
             save_folder = None
 
-        # --- stream: (T, N_t, Dx), (T, N_t, Dy) ---
-        # x_seq, y_seq = self.materialize_stream()
-        # x_seq = x_seq.to(device)
-        # y_seq = y_seq.to(device)
-        # T = x_seq.shape[0]
+        # ---------------- hyperparams ----------------
+        K_train = int(getattr(cfg, "K_train", 1))
+        
+        # beta schedule config (defaults keep old behavior)
+        beta_kind = str(getattr(cfg, "beta_scheduler", "constant")).lower()
+        beta_max  = float(getattr(cfg, "beta_max", 1.0))  # keep cfg.beta as "beta_max"
+        warmup_updates = int(getattr(cfg, "beta_warmup_update", 0))
+        beta_min = float(getattr(cfg, "beta_min", 0.0))
+        sigmoid_k = float(getattr(cfg, "beta_sigmoid_k", 10.0))
 
-        # x_dim = int(getattr(cfg, "x_dim"))
-        # y_dim = int(getattr(cfg, "y_dim"))
+        beta_scheduler = BetaSchedule(
+            kind=beta_kind,
+            beta_max=beta_max,
+            warmup_updates=warmup_updates,
+            beta_min=beta_min,
+            sigmoid_k=sigmoid_k,
+        )
 
-        # lt_head_only = bool(cfg.lt_head_only)
-        # pred_hidden = int(cfg.pred_hidden)
+        lr = float(getattr(cfg, "lr", 1e-3))
+        grad_clip = float(getattr(cfg, "grad_clip", 0.0))
+        print_every = int(getattr(cfg, "print_every", 10))
 
-        # hyper_hidden_dim = int(cfg.hyper_hidden_dim)
-        # enc_dim = int(cfg.enc_dim)
-        # h_dim = int(cfg.state_dim)
-        # z_dim = int(cfg.z_dim)
-
-        K_train = int(cfg.K_train)
-        beta = float(cfg.beta)
-        kl_mc = getattr(cfg,'kl_mc', None)
-
-        # predictor = predictor_template(
-        #     x_dim=x_dim,
-        #     y_dim=y_dim,
-        #     hidden_dim=pred_hidden,
-        # )
-        # for p in predictor.parameters():
-        #     p.requires_grad_(False)
-        # predictor.eval()
-        # do NOT .to(device)
-        # do NOT add to optimizer
-
-        model = build_model_from_cfg(self.model_dict[lt_type]).to(device)
-
-        # model = LatentTrack(
-        #     h_dim=h_dim,
-        #     x_dim=x_dim,
-        #     y_dim=y_dim,
-        #     z_dim=z_dim,
-        #     hyper_hidden_dim=hyper_hidden_dim,
-        #     enc_dim=enc_dim,
-        #     predictor=predictor,
-        #     lt_head_only=lt_head_only,
-        #     structured=structured,
-        #     kl_mc=kl_mc,
-        # ).to(device)
-
-        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
-
+        # rolling/chunk window + stride
         W = int(getattr(cfg, "window", 256))
         S = int(getattr(cfg, "stride", 1))
 
+        # training style selector
+        train_style = str(getattr(cfg, "training_style", getattr(cfg, "train_style", "exact"))).lower()
+        train_style = train_style.replace("-", "_").strip()
+        if train_style in ("exact", "rolling", "rolling_window"):
+            train_style = "exact"
+        elif train_style in ("chunk", "chunk_stride", "tbptt"):
+            train_style = "chunk"
+        elif train_style in ("approx", "approx_stride", "approximate", "approximate_stride"):
+            train_style = "approx"
+        else:
+            raise ValueError(f"Unknown training_style='{train_style}'. Use exact|chunk|approx.")
+
+        # ---------------- model/opt ----------------
+        model = build_model_from_cfg(self.model_dict[model_key]).to(device)
+        opt = torch.optim.Adam(model.parameters(), lr=lr)
+
+        # ---------------- weighting ----------------
         weighter = WindowWeighter(
             weighting=getattr(cfg, "weighting", "uniform"),
             recency_lambda=getattr(cfg, "recency_lambda", 1.0),
@@ -1829,142 +1255,317 @@ class Trainer:
         trace = {"step": [], "loss": [], "nll": [], "kl": []}
         update_step = 0
 
-        for ep in range(1, cfg.epochs + 1):
+        # ===================== helpers ======================
+
+        def _weights_from_nlls(nlls_list: List[float]) -> torch.Tensor:
+            # returns normalized weights on device, shape [L]
+            nlls_t = torch.as_tensor(nlls_list, device=device, dtype=torch.float64)
+            w = weighter.compute_weights(nlls_t.detach())
+            w = w / torch.clamp(w.sum(), min=1e-8)
+            return w
+
+        # ===================== training =====================
+        for ep in range(1, int(getattr(cfg, "epochs", 1)) + 1):
             model.train()
             weighter.reset()
 
+            # New stream each epoch
             x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
             x_seq = x_seq.to(device)
             y_seq = y_seq.to(device)
-            T = x_seq.shape[0]
+            T = int(x_seq.shape[0])
 
             logs: Dict[str, float] = {"nll": 0.0, "kl": 0.0, "loss": 0.0}
             n = 0
 
-            for t in range(T):
-                end = t + 1
-                do_update = (end % S == 0) or (end == T)
-                if not do_update:
-                    continue
+            # -------------------------------------------------
+            # STYLE 1: EXACT (rolling window replay every stride)
+            # -------------------------------------------------
+            if train_style == "exact":
+                for t in range(T):
+                    end = t + 1
+                    do_update = (end % S == 0) or (end == T)
+                    if not do_update:
+                        continue
 
-                start = max(0, end - W)
-                L = end - start
-                if L <= 0:
-                    continue
+                    start = max(0, end - W)
+                    L = end - start
+                    if L <= 0:
+                        continue
 
-                # -------------------------------
-                # 1) recompute s_start (no grad)
-                # -------------------------------
-                with torch.no_grad():
-                    h_prefix = model.summ.init_state(batch_size=1, device=device)  # (1,B,H)
-                    for u in range(start):
-                        x_u = _ensure_BND(x_seq[u : u + 1])  # (1,N,Dx)
-                        y_u = _ensure_BND(y_seq[u : u + 1])  # (1,N,Dy)
-                        h_prefix = model.update_state(h_prefix, x_u, y_u)
+                    # 1) recompute prefix state up to `start` with *current* params (no grad)
+                    with torch.no_grad():
+                        h_prefix = model.init_state(batch_size=1, device=device)
+                        for u in range(start):
+                            x_u = _ensure_BND(x_seq[u : u + 1])
+                            y_u = _ensure_BND(y_seq[u : u + 1])
+                            h_prefix = model.update_state(h_prefix, x_u, y_u, K=1)
 
-                # -------------------------------
-                # 2) training pass over window
-                # -------------------------------
-                h_prev = h_prefix
-                losses_u: List[torch.Tensor] = []
-                nlls_u: List[float] = []
-                kls_u: List[float] = []
+                    # 2) replay window with grad
+                    h_prev = h_prefix
+                    losses_u: List[torch.Tensor] = []
+                    nlls_u: List[float] = []
+                    kls_u: List[float] = []
+                    beta_u = beta_scheduler(update_step)
 
-                for u in range(start, end):
-                    x_u = _ensure_BND(x_seq[u : u + 1])
-                    y_u = _ensure_BND(y_seq[u : u + 1])
+                    for u in range(start, end):
+                        x_u = _ensure_BND(x_seq[u : u + 1])
+                        y_u = _ensure_BND(y_seq[u : u + 1])
 
-                    loss_u, stats_u, h_curr = model.elbo_step(h_prev, x_u, y_u, beta=beta, K=K_train)
+                        loss_u, stats_u, h_curr = model.elbo_step(h_prev=h_prev, x_t=x_u, y_t=y_u, beta=beta_u, K=K_train)
 
-                    losses_u.append(loss_u)
-                    nlls_u.append(float(stats_u.get("nll", 0.0)))
-                    kls_u.append(float(stats_u.get("kl", 0.0)))
+                        losses_u.append(loss_u)
+                        nlls_u.append(float(stats_u.get("nll", 0.0)))
+                        kls_u.append(float(stats_u.get("kl", 0.0)))
 
+                        logs["nll"] += float(stats_u.get("nll", 0.0))
+                        logs["kl"] += float(stats_u.get("kl", 0.0))
+                        logs["loss"] += float(loss_u.item())
+                        n += 1
+                        h_prev = h_curr
 
-                    logs["nll"] += float(stats_u.get("nll", 0.0))
-                    logs["kl"] += float(stats_u.get("kl", 0.0))
-                    logs["loss"] += float(loss_u.item())
+                    w = _weights_from_nlls(nlls_u)                  # [L]
+                    loss = (w * torch.stack(losses_u, dim=0)).sum() # scalar
+
+                    if (update_step % print_every == 0) or (end == T):
+                        print(
+                            f"[{model_name}][{train_style}] ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
+                            f"loss={float(loss.item()):.4f} "
+                            f"nll={float(np.mean(nlls_u)) if nlls_u else float('nan'):.4f} "
+                            f"kl={float(np.mean(kls_u)) if kls_u else float('nan'):.4f}"
+                        )
+
+                    trace["step"].append(float(update_step))
+                    trace["loss"].append(float(loss.item()))
+                    trace["nll"].append(float(np.mean(nlls_u) if nlls_u else 0.0))
+                    trace["kl"].append(float(np.mean(kls_u) if kls_u else 0.0))
+                    update_step += 1
+
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    if grad_clip > 0:
+                        nn.utils.clip_grad_norm_(list(model.parameters()), grad_clip)
+                    opt.step()
+
+            # -------------------------------------------------
+            # STYLE 2: CHUNK (TBPTT inside window; stride updates)
+            # -------------------------------------------------
+            elif train_style == "chunk":
+                t0 = 0
+                h = model.init_state(batch_size=1, device=device)
+
+                losses_acc: List[torch.Tensor] = []
+                nlls_acc: List[float] = []
+                kls_acc: List[float] = []
+
+                for t in range(T):
+                    x_t = _ensure_BND(x_seq[t : t + 1])
+                    y_t = _ensure_BND(y_seq[t : t + 1])
+
+                    beta_u = beta_scheduler(update_step)
+                    loss_t, stats_t, h = model.elbo_step(h, x_t, y_t, beta=beta_u, K=K_train)
+
+                    losses_acc.append(loss_t)
+                    nlls_acc.append(float(stats_t.get("nll", 0.0)))
+                    kls_acc.append(float(stats_t.get("kl", 0.0)))
+
+                    logs["nll"] += float(stats_t.get("nll", 0.0))
+                    logs["kl"] += float(stats_t.get("kl", 0.0))
+                    logs["loss"] += float(loss_t.item())
                     n += 1
 
-                    h_prev = h_curr
+                    # stride update inside the chunk (but not at the window end)
+                    in_window = (t - t0 + 1)
+                    do_stride_update = (in_window % S == 0) and (in_window < W)
+                    do_window_end = (in_window == W) or (t == T - 1)
 
-                # weights from per-step nll (shape [L])
-                nlls_t = torch.as_tensor(nlls_u, device=device, dtype=torch.float32)
-                w = weighter.compute_weights(nlls_t.detach())
-                w = w / torch.clamp(w.sum(), min=1e-8)
+                    if do_stride_update or do_window_end:
+                        w = _weights_from_nlls(nlls_acc)  # [L]
+                        loss = (w * torch.stack(losses_acc, dim=0)).sum()
 
-                losses_t = torch.stack(losses_u, dim=0)  # [L]
-                loss = (w * losses_t).sum()
+                        if (update_step % print_every == 0) or do_window_end:
+                            print(
+                                f"[{model_name}][{train_style}] ep={ep}/{cfg.epochs} t={t+1}/{T} upd={update_step} "
+                                f"loss={float(loss.item()):.4f} "
+                                f"nll={float(np.mean(nlls_acc)) if nlls_acc else float('nan'):.4f} "
+                                f"kl={float(np.mean(kls_acc)) if kls_acc else float('nan'):.4f}"
+                            )
 
-                # ---- progress print (once per update) ----
-                if (update_step % int(getattr(cfg, "print_every", 10)) == 0) or (end == T):
-                    nll_u_mean = float(np.mean(nlls_u)) if len(nlls_u) else float("nan")
-                    kl_u_mean  = float(np.mean(kls_u))  if len(kls_u)  else float("nan")
-                    loss_val   = float(loss.item())
-                    print(
-                        f"[LT]{' [structured]' if structured else ' [unstructured]'} "
-                        f"ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
-                        f"loss={loss_val:.4f} nll={nll_u_mean:.4f} kl={kl_u_mean:.4f}"
-                    )
+                        trace["step"].append(float(update_step))
+                        trace["loss"].append(float(loss.item()))
+                        trace["nll"].append(float(np.mean(nlls_acc) if nlls_acc else 0.0))
+                        trace["kl"].append(float(np.mean(kls_acc) if kls_acc else 0.0))
+                        update_step += 1
 
-                trace["step"].append(float(update_step))
-                trace["loss"].append(float(loss.item()))
-                trace["nll"].append(float(np.mean(nlls_u) if len(nlls_u) else 0.0))
-                trace["kl"].append(float(np.mean(kls_u) if len(kls_u) else 0.0))
-                update_step += 1
+                        opt.zero_grad(set_to_none=True)
+                        loss.backward()
+                        if grad_clip > 0:
+                            nn.utils.clip_grad_norm_(list(model.parameters()), grad_clip)
+                        opt.step()
 
+                        # TBPTT truncation point after every optimizer step
+                        h = h.detach()
+                        losses_acc.clear()
+                        nlls_acc.clear()
+                        kls_acc.clear()
 
-                # # DELETE =========================================================================
-                # print("pre enc w:",   next(lt.enc.parameters()).detach().view(-1)[0].item())
-                # print("pre summ w:",  next(lt.summ.parameters()).detach().view(-1)[0].item())
-                # print("pre hyper w:", next(lt.hyper.parameters()).detach().view(-1)[0].item())
+                        if do_window_end:
+                            t0 = t + 1
+                            weighter.reset()
 
-                # print("pre post w:",  next(lt.posterior.parameters()).detach().view(-1)[0].item())
-                # if structured:
-                #     print("pre trans w:", next(lt.transition.parameters()).detach().view(-1)[0].item())
-                # else:
-                #     print("pre prior w:", next(lt.prior.parameters()).detach().view(-1)[0].item())
-                # # =================================================================================
+            # -------------------------------------------------
+            # STYLE 3: APPROX (micro-steps + window-end TBPTT replay)
+            # -------------------------------------------------
+            else:  # style == "approx"
+                t0 = 0
+                # detached streaming state (used for micro-steps + to seed replay start)
+                h_det = model.init_state(batch_size=1, device=device).detach()
+                h0_det = h_det.detach()
 
-                opt.zero_grad(set_to_none=True)
+                buf_x: List[torch.Tensor] = []
+                buf_y: List[torch.Tensor] = []
+                buf_nll: List[float] = []
+                buf_kl: List[float] = []
+                # (loss tensors for replay are computed at window end; micro-step uses loss_t directly)
 
-                loss.backward()
-                if getattr(cfg, "grad_clip", 0.0) > 0:
-                    nn.utils.clip_grad_norm_(list(model.parameters()), cfg.grad_clip,
-                    )
-                opt.step()
+                for t in range(T):
+                    x_t = _ensure_BND(x_seq[t : t + 1])
+                    y_t = _ensure_BND(y_seq[t : t + 1])
 
-                # # DELETE ======================================================================
-                # print("post enc w:",   next(lt.enc.parameters()).detach().view(-1)[0].item())
-                # print("post summ w:",  next(lt.summ.parameters()).detach().view(-1)[0].item())
-                # print("post hyper w:", next(lt.hyper.parameters()).detach().view(-1)[0].item())
+                    # store for window replay
+                    buf_x.append(x_t)
+                    buf_y.append(y_t)
 
-                # print("post post w:",  next(lt.posterior.parameters()).detach().view(-1)[0].item())
-                # if structured:
-                #     print("post trans w:", next(lt.transition.parameters()).detach().view(-1)[0].item())
-                # else:
-                #     print("post prior w:", next(lt.prior.parameters()).detach().view(-1)[0].item())
-                # # ==============================================================================
+                    in_window = (t - t0 + 1)
+                    do_micro = (in_window % S == 0) and (in_window < W)
+                    do_window_end = (in_window == W) or (t == T - 1)
 
+                    # ---- micro-step: short-horizon update at time t (stopgrad on h_{t-1}) ----
+                    if do_micro:
+                        beta_u = beta_scheduler(update_step)
+                        loss_t, stats_t, _ = model.elbo_step(h_det.detach(), x_t, y_t, beta=beta_u, K=K_train)
+
+                        nll_t = float(stats_t.get("nll", 0.0))
+                        kl_t = float(stats_t.get("kl", 0.0))
+
+                        logs["nll"] += nll_t
+                        logs["kl"] += kl_t
+                        logs["loss"] += float(loss_t.item())
+                        n += 1
+
+                        if (update_step % print_every == 0):
+                            print(
+                                f"[{model_name}][{train_style} micro] ep={ep}/{cfg.epochs} t={t+1}/{T} upd={update_step} "
+                                f"loss={float(loss_t.item()):.4f} nll={nll_t:.4f} kl={kl_t:.4f}"
+                            )
+
+                        trace["step"].append(float(update_step))
+                        trace["loss"].append(float(loss_t.item()))
+                        trace["nll"].append(nll_t)
+                        trace["kl"].append(kl_t)
+                        update_step += 1
+
+                        opt.zero_grad(set_to_none=True)
+                        loss_t.backward()
+                        if grad_clip > 0:
+                            nn.utils.clip_grad_norm_(list(model.parameters()), grad_clip)
+                        opt.step()
+
+                    # ---- advance detached filter state (no grad) under *current* params ----
+                    with torch.no_grad():
+                        h_det = model.update_state(h_det, x_t, y_t, K=1)
+
+                    # for replay weights (optional: store running stats from the micro forward if you want;
+                    # but replay recomputes anyway. we keep these only for diagnostics.)
+                    # (If you want: you can fill buf_nll/buf_kl via a no_grad elbo_step, but that doubles compute.)
+
+                    # ---- window end: TBPTT replay over buffered window starting from stored h0_det ----
+                    if do_window_end:
+                        # replay with grad
+                        h_prev = h0_det.detach()
+                        losses_u: List[torch.Tensor] = []
+                        nlls_u: List[float] = []
+                        kls_u: List[float] = []
+                        beta_u = beta_scheduler(update_step)
+
+                        for x_u, y_u in zip(buf_x, buf_y):
+                            loss_u, stats_u, h_prev = model.elbo_step(h_prev, x_u, y_u, beta=beta_u, K=K_train)
+                            losses_u.append(loss_u)
+                            nlls_u.append(float(stats_u.get("nll", 0.0)))
+                            kls_u.append(float(stats_u.get("kl", 0.0)))
+
+                            logs["nll"] += float(stats_u.get("nll", 0.0))
+                            logs["kl"] += float(stats_u.get("kl", 0.0))
+                            logs["loss"] += float(loss_u.item())
+                            n += 1
+
+                        w = _weights_from_nlls(nlls_u)
+                        loss = (w * torch.stack(losses_u, dim=0)).sum()
+
+                        print(
+                            f"[{model_name}][{train_style} tbptt] ep={ep}/{cfg.epochs} t={t+1}/{T} upd={update_step} "
+                            f"loss={float(loss.item()):.4f} "
+                            f"nll={float(np.mean(nlls_u)) if nlls_u else float('nan'):.4f} "
+                            f"kl={float(np.mean(kls_u)) if kls_u else float('nan'):.4f}"
+                        )
+
+                        trace["step"].append(float(update_step))
+                        trace["loss"].append(float(loss.item()))
+                        trace["nll"].append(float(np.mean(nlls_u) if nlls_u else 0.0))
+                        trace["kl"].append(float(np.mean(kls_u) if kls_u else 0.0))
+                        update_step += 1
+
+                        opt.zero_grad(set_to_none=True)
+                        loss.backward()
+                        if grad_clip > 0:
+                            nn.utils.clip_grad_norm_(list(model.parameters()), grad_clip)
+                        opt.step()
+
+                        # after window-end update, set filter state to the replay end-state (consistent w/ current params)
+                        h_det = h_prev.detach()
+                        h0_det = h_det.detach()
+
+                        # reset window
+                        buf_x.clear()
+                        buf_y.clear()
+                        buf_nll.clear()
+                        buf_kl.clear()
+                        t0 = t + 1
+                        weighter.reset()
+
+            # epoch summary
             for k in logs:
                 logs[k] /= max(1, n)
 
-            print(f"[LT][ep {ep}] Loss {logs['loss']:.4f} | NLL {logs['nll']:.4f} | KL {logs['kl']:.4f}")
+            print(f"[{model_name}][ep {ep}][{train_style}] Loss {logs['loss']:.4f} | NLL {logs['nll']:.4f} | KL {logs['kl']:.4f}")
             last_logs = logs
 
+        # ---------------- save ----------------
         if save_folder:
             save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
             model_path = save_folder / "model.pt"
-            save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates", title="<MODEL> per-update diagnostics")
-            save_single(model_path, model, opt, args=cfg,
-            metrics=last_logs, epoch=cfg.epochs,
-            extra={"model": "latenttrack", "structured": structured},
-            )
-            print(f"[LT] Saved model: {model_path}")
 
-        # Stateful eval should handle LT directly (see patch below)
-        test_metrics = self.eval_regression_stateful(model, save_folder, eval_cfg=cfg)
+            save_update_loss_curve(
+                Path(save_folder),
+                trace,
+                fname_stem="loss_curve_updates",
+                title=f"{model_name} per-update diagnostics ({train_style})",
+            )
+
+            save_single(
+                model_path,
+                model,
+                opt,
+                args=cfg,
+                metrics=last_logs,
+                epoch=int(getattr(cfg, "epochs", 1)),
+                extra={"model_key": model_key, "training_style": train_style, "structured": structured},
+            )
+            print(f"[{model_name}] Saved model: {model_path}")
+
+        # ---------------- eval ----------------
+        test_metrics = self.eval_regression_stateful(model, Path(save_folder) if save_folder else None, eval_cfg=cfg)
 
         return TrainReturn(
             model=model,
@@ -1973,6 +1574,7 @@ class Trainer:
             test_metrics=test_metrics,
             ckpt_path=Path(save_folder) if save_folder else None,
         )
+
 
 
 if __name__ == "__main__":
@@ -1987,7 +1589,7 @@ if __name__ == "__main__":
     #   - auto_gen: if True and configs missing, auto-write them
     # ------------------------------------------------------------
     model_list = ["LT_structured", "LT_unstructured", "VRNN", "DSSM", "MC-DO", "BBB", "DeepEns"] 
-    # model_list = ["MC-DO"]
+    # model_list = ["MC-DO", "DeepEns", "BBB"]
     config_path = Path("configs") / "e1_synthetic"
     auto_gen = True
     save_path = "results"

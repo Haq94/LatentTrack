@@ -1,5 +1,5 @@
 {
-  "experiment": "e1_synthetic_12_24_2025",
+  "experiment": "e1_synthetic_12_25_2025",
   "data": {
     "name": "SyntheticE1",
     "N_t": 8,
@@ -8,18 +8,22 @@
   },
   "train": {
     "T": 12000,
-    "epochs": 2,
+    "epochs": 10,
     "window": 256,
     "stride": 32,
     "seed": 0,
     "lr": 0.002,
-    "beta": 1.0,
     "grad_clip": 1.0,
+    "beta_scheduler": "linear",
+    "beta_max": 1.0,
+    "beta_warmup_update": 200,
     "weighting": "fixed_recency",
     "recency_lambda": 0.9,
     "surprise_alpha": 0.8,
     "ema_alpha": 0.75,
-    "K_train": 10
+    "K_train": 10,
+    "train_style": "chunk",
+    "print_every": 10
   },
   "eval": {
     "T_eval": 12000,

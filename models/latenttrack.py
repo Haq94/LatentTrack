@@ -394,12 +394,6 @@ class LatentTrack(nn.Module):
         q_tm1 = self.posterior_dist(h_prev)
         z_prev = q_tm1.rsample((K,))  # (K,B,z)
 
-        # # NOTE: CHECK THIS
-        # if mc < K:
-        #     reps = (K + mc - 1) // mc
-        #     z_prev = z_prev.repeat(reps, 1, 1)
-        # z_prev = z_prev[:K]  # (K,B,z)
-
         mu_list, logvar_list = [], []
         for k in range(K):
             p_t = self.transition_dist(h_prev, z_prev[k])   # Normal over z_t

@@ -1,5 +1,5 @@
 {
   "model_name": "DeepEns",
-  "hidden": 42,
+  "hidden": 18,
   "M": 10
 }

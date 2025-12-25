@@ -32,51 +32,40 @@ class DeepEnsemble(nn.Module):
         self.M = int(M)
         self.members = nn.ModuleList([base_ctor() for _ in range(self.M)])
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, K: Optional[int] = None) -> Tuple[torch.Tensor, torch.Tensor]:
         """
-        Returns stacked member outputs:
-          out: (M, Bflat, 2*D_y)
+        Grad-enabled ensemble forward (MC-DO compatible).
+
+        Input:
+            x: (B,N_t,D_x) or (B,D_x)
+
+        Output:
+            mu_samps     : (M, Bflat, D_y)
+            logvar_samps : (M, Bflat, D_y)
         """
         x = _ensure_BND(x)
         B, N_t, D_x = x.shape
-        x_flat = x.reshape(B * N_t, D_x)
-        outs = [m(x_flat) for m in self.members]  # each (Bflat, 2*D_y)
-        return torch.stack(outs, dim=0)
+        x_flat = x.reshape(B * N_t, D_x)  # (Bflat, D_x)
+
+        outs = [m(x_flat) for m in self.members]          # list of (Bflat, 2*D_y)
+        out = torch.stack(outs, dim=0)                    # (M, Bflat, 2*D_y)
+
+        D = out.size(-1)
+        if D % 2 != 0:
+            raise ValueError(f"Expected last dim = 2*D_y, got {tuple(out.shape)}")
+        D_y = D // 2
+
+        mu_samps = out[:, :, :D_y]                        # (M, Bflat, D_y)
+        logvar_samps = out[:, :, D_y:]                    # (M, Bflat, D_y)
+        return mu_samps, logvar_samps
 
     @torch.no_grad()
-    def predict(self, x: torch.Tensor,  K: Optional[int] = None) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Return per-member Gaussian params for mixture metrics.
-
-        NOTE: K is accepted for API compatibility with eval_regression, but is ignored:
-        DeepEnsemble always uses all M members.
-
-        Input:
-        x: (B,N_t,D_x) or (B,D_x); in this repo B should be 1.
-
-        Output:
-        mu_samps: (M, N_t, D_y)
-        logvar_samps: (M, N_t, D_y)
-        """
+    def predict(self, x: torch.Tensor, K: Optional[int] = None):
         x = _ensure_BND(x)
         B, N_t, D_x = x.shape
         if B != 1:
             raise ValueError(f"DeepEnsemble.predict expects online batch B=1, got B={B}")
-
-        x_flat = x.reshape(B * N_t, D_x)  # (N_t, D_x) since B=1
-
-        mu_list = []
-        logvar_list = []
-        for m in self.members:
-            out = m(x_flat)  # (N_t, 2*D_y)
-            if out.shape[-1] % 2 != 0:
-                raise ValueError(f"Expected last dim 2*D_y, got {out.shape}")
-            D_y = out.shape[-1] // 2
-            mu, logvar = torch.split(out, D_y, dim=-1)  # (N_t,D_y) each
-            mu_list.append(mu)
-            logvar_list.append(logvar)
-
-        mu_samps = torch.stack(mu_list, dim=0)         # (M, N_t, D_y)
-        logvar_samps = torch.stack(logvar_list, dim=0) # (M, N_t, D_y)
+        mu_samps, logvar_samps = self.forward(x, K=K)  # (M, N_t, D_y) since Bflat=N_t
         return mu_samps, logvar_samps
+
 

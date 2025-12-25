@@ -1,4 +1,4 @@
-# utils/gen_config.py
+# utils/gen_config_e1_synthetic.py
 from __future__ import annotations
 
 import argparse
@@ -20,7 +20,7 @@ def make_common() -> Dict[str, Any]:
     NO model hyperparameters in here.
     """
     return {
-        "experiment": "e1_synthetic_12_24_2025",
+        "experiment": "e1_synthetic_12_25_2025",
         "data": {
             "name": "SyntheticE1",
             "N_t": 8,
@@ -29,13 +29,17 @@ def make_common() -> Dict[str, Any]:
         },
         "train": {
             "T": 12000,             # 12000 samples
-            "epochs": 2,
+            "epochs": 10,
             "window": 256,      # 256
             "stride": 32,       # 32
             "seed": 0,
             "lr": 2e-3,
-            "beta": 1.0,
             "grad_clip": 1.0,
+
+            # Beta scheduler
+            "beta_scheduler": "linear",
+            "beta_max": 1.0,
+            "beta_warmup_update": 200,
 
             # If you’re using window weighting across baselines/LT
             "weighting": "fixed_recency",  # ["uniform", "fixed_recency", "surprise"]
@@ -45,6 +49,12 @@ def make_common() -> Dict[str, Any]:
 
             # MC controls (optional)
             "K_train": 10,
+
+            # Train type ["exact", "chunk", "approx"]
+            "train_style": "chunk",
+
+            # Print every
+            "print_every": 10,
         },
         "eval": {
             "T_eval": 12000,         # 1000 samples
@@ -59,17 +69,17 @@ def make_common() -> Dict[str, Any]:
 def make_bbb() -> Dict[str, Any]:
     return {
         "model_name": "BBB",
-        "hidden": 96,
+        "hidden": 42,
     }
 
 
 def make_dssm() -> Dict[str, Any]:
     return {
         "model_name": "DSSM",
-        "state_dim": 32,
+        "state_dim": 2,
         "z_dim": 8,
-        "embed_dim": 70,
-        "mlp_dim": 60,
+        "embed_dim": 50,
+        "mlp_dim": 40,
         "post_hidden_dim": 8,
     }
 
@@ -77,17 +87,17 @@ def make_dssm() -> Dict[str, Any]:
 def make_vrnn() -> Dict[str, Any]:
     return {
         "model_name": "VRNN",
-        "state_dim": 32,
+        "state_dim": 2,
         "z_dim": 8,
-        "latent_dim": 24,
-        "hidden_dim": 85,
+        "latent_dim": 50,
+        "hidden_dim": 50,
     }
 
 
 def make_deep_ens() -> Dict[str, Any]:
     return {
         "model_name": "DeepEns",
-        "hidden": 42,
+        "hidden": 18,
         "M": 10,
     }
 
@@ -95,7 +105,7 @@ def make_deep_ens() -> Dict[str, Any]:
 def make_mcdo() -> Dict[str, Any]:
     return {
         "model_name": "MC-DO",
-        "hidden": 136,
+        "hidden": 60,
         "dropout_p": 0.1,
     }
 
@@ -105,13 +115,13 @@ def make_lt_unstructured() -> Dict[str, Any]:
         "model_name": "LT",
         "structured": False,
 
-        "enc_dim": 16,
-        "state_dim": 32,
-        "pred_hidden": 16,
+        "enc_dim": 10,
+        "state_dim": 2,
+        "pred_hidden": 10,
         "z_dim": 8,
 
         "lt_head_only": False,
-        "hyper_hidden_dim": 38,
+        "hyper_hidden_dim": 20,
     }
 
 
@@ -120,15 +130,15 @@ def make_lt_structured() -> Dict[str, Any]:
         "model_name": "LT",
         "structured": True,
 
-        "enc_dim": 16,
-        "state_dim": 32,
-        "pred_hidden": 16,
+        "enc_dim": 10,
+        "state_dim": 2,
+        "pred_hidden": 10,
         "z_dim": 8,
 
         "lt_head_only": False,
-        "hyper_hidden_dim": 36,
+        "hyper_hidden_dim": 19,
 
-        "kl_mc": 3,
+        "kl_mc": 10,
     }
 
 
