@@ -25,7 +25,6 @@ def count_test_parameters(
     Example:
         - For LatentTrack: exclude_substrings=["posterior"]
         - For DSSM:        exclude_substrings=["post_net"]
-        - For VRNN:        exclude_substrings=["enc"]
     """
     if exclude_substrings is None:
         exclude_substrings = []

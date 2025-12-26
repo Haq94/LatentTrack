@@ -1,0 +1,8 @@
+{
+  "model_name": "DSSM",
+  "state_dim": 16,
+  "z_dim": 32,
+  "embed_dim": 65,
+  "mlp_dim": 67,
+  "post_hidden_dim": 16
+}

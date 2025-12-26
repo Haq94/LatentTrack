@@ -1,5 +1,5 @@
 {
-  "experiment": "e1_synthetic_12_25_2025",
+  "experiment": "synthetic_e1",
   "data": {
     "name": "SyntheticE1",
     "N_t": 8,
@@ -7,10 +7,10 @@
     "y_dim": 1
   },
   "train": {
-    "T": 12000,
-    "epochs": 10,
-    "window": 256,
-    "stride": 32,
+    "T": 20,
+    "epochs": 3,
+    "window": 10,
+    "stride": 3,
     "seed": 0,
     "lr": 0.002,
     "grad_clip": 1.0,
@@ -26,7 +26,7 @@
     "print_every": 10
   },
   "eval": {
-    "T_eval": 12000,
+    "T_eval": 10,
     "seed_eval": 1234,
     "K_eval": 100
   }

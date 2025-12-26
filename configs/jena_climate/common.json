@@ -1,0 +1,36 @@
+{
+  "experiment": "jena_climate",
+  "data": {
+    "name": "JenaClimate",
+    "N_t": 1,
+    "x_dim": 13,
+    "y_dim": 1
+  },
+  "train": {
+    "split_frac": 0.7,
+    "horizon": 1,
+    "T": 20,
+    "epochs": 1,
+    "window": 10,
+    "stride": 3,
+    "seed": 0,
+    "lr": 0.002,
+    "grad_clip": 1.0,
+    "beta_scheduler": "linear",
+    "beta_max": 1.0,
+    "beta_warmup_update": 200,
+    "weighting": "fixed_recency",
+    "recency_lambda": 0.9,
+    "surprise_alpha": 0.8,
+    "ema_alpha": 0.75,
+    "K_train": 10,
+    "train_style": "chunk",
+    "print_every": 10
+  },
+  "eval": {
+    "horizon": 1,
+    "T_eval": 10,
+    "seed_eval": 1234,
+    "K_eval": 100
+  }
+}

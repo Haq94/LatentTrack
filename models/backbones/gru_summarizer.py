@@ -12,19 +12,19 @@ class GRUSummarizer(nn.Module):
         self.hidden_dim = hidden_dim
         self.gru = nn.GRU(input_size=in_dim, hidden_size=hidden_dim, batch_first=True)
 
-    def init_state(self, batch_size, device=None, dtype=None):
+    def init_state(self, batch_size, device=None, dtype=torch.float64):
         return torch.zeros(1, batch_size, self.hidden_dim, device=device, dtype=dtype)
 
-    def forward(self, s_prev, e_t):
+    def forward(self, h_prev, e_t):
         """
-        s_prev: (1, B, H) or None
+        h_prev: (1, B, H) or None
         e_t:    (B, 1, E)  encoded evidence for time t
-        returns s_t: (1, B, H)
+        returns h_t: (1, B, H)
         """
-        if s_prev is None:
-            s_prev = self.init_state(e_t.shape[0], device=e_t.device, dtype=e_t.dtype)
-        _, s_t = self.gru(e_t, s_prev)
-        return s_t
+        if h_prev is None:
+            h_prev = self.init_state(e_t.shape[0], device=e_t.device, dtype=e_t.dtype)
+        _, h_t = self.gru(e_t, h_prev)
+        return h_t
 
 class Enc(nn.Module):
     """One-step encoder e_t = Enc(x_t, y_t) in (B, 1, E)."""

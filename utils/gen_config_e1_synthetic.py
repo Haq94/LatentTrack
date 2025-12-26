@@ -20,7 +20,7 @@ def make_common() -> Dict[str, Any]:
     NO model hyperparameters in here.
     """
     return {
-        "experiment": "e1_synthetic_12_25_2025",
+        "experiment": "synthetic_e1",
         "data": {
             "name": "SyntheticE1",
             "N_t": 8,
@@ -28,10 +28,10 @@ def make_common() -> Dict[str, Any]:
             "y_dim": 1,
         },
         "train": {
-            "T": 12000,             # 12000 samples
-            "epochs": 10,
-            "window": 256,      # 256
-            "stride": 32,       # 32
+            "T": 20,             # 12000 samples
+            "epochs": 3,
+            "window": 10,      # 256
+            "stride": 3,       # 32
             "seed": 0,
             "lr": 2e-3,
             "grad_clip": 1.0,
@@ -57,14 +57,14 @@ def make_common() -> Dict[str, Any]:
             "print_every": 10,
         },
         "eval": {
-            "T_eval": 12000,         # 1000 samples
+            "T_eval": 10,         # 1000 samples
             "seed_eval": 1234,
             "K_eval": 100,
         },
     }
 
 
-# ---------------- Model-specific configs (NO prefixes) ---------------- #
+# ---------------- Model-Configs: Synthetic E1 ---------------- #
 
 def make_bbb() -> Dict[str, Any]:
     return {
@@ -76,21 +76,21 @@ def make_bbb() -> Dict[str, Any]:
 def make_dssm() -> Dict[str, Any]:
     return {
         "model_name": "DSSM",
-        "state_dim": 2,
+        "state_dim": 4,
         "z_dim": 8,
-        "embed_dim": 50,
-        "mlp_dim": 40,
-        "post_hidden_dim": 8,
+        "embed_dim": 35,
+        "mlp_dim": 44,
+        "post_hidden_dim": 6,
     }
 
 
 def make_vrnn() -> Dict[str, Any]:
     return {
         "model_name": "VRNN",
-        "state_dim": 2,
+        "state_dim": 4,
         "z_dim": 8,
-        "latent_dim": 50,
-        "hidden_dim": 50,
+        "latent_dim": 40,
+        "hidden_dim": 44,
     }
 
 
@@ -115,13 +115,13 @@ def make_lt_unstructured() -> Dict[str, Any]:
         "model_name": "LT",
         "structured": False,
 
-        "enc_dim": 10,
-        "state_dim": 2,
+        "enc_dim": 13,
+        "state_dim": 4,
         "pred_hidden": 10,
         "z_dim": 8,
 
         "lt_head_only": False,
-        "hyper_hidden_dim": 20,
+        "hyper_hidden_dim": 19,
     }
 
 
@@ -130,41 +130,35 @@ def make_lt_structured() -> Dict[str, Any]:
         "model_name": "LT",
         "structured": True,
 
-        "enc_dim": 10,
-        "state_dim": 2,
+        "enc_dim": 14,
+        "state_dim": 4,
         "pred_hidden": 10,
         "z_dim": 8,
 
         "lt_head_only": False,
-        "hyper_hidden_dim": 19,
+        "hyper_hidden_dim": 18,
 
         "kl_mc": 10,
     }
 
+def create_synthetic_e1_config_json(out_dir: str = "configs/e1_synthetic") -> Path:
+    """
+    Python-callable config writer. NO argparse here.
+    Returns the config directory Path.
+    """
+    out_dir_p = Path(out_dir)
 
-def main():
-    p = argparse.ArgumentParser(description="Generate per-model JSON configs + common.json.")
-    p.add_argument(
-        "--out_dir",
-        type=str,
-        default="configs/e1_synthetic",
-        help="Directory to write common.json and per-model json files.",
-    )
-    args = p.parse_args()
-    out_dir = Path(args.out_dir)
+    _write_json(out_dir_p / "common.json", make_common())
 
-    # common.json
-    _write_json(out_dir / "common.json", make_common())
+    _write_json(out_dir_p / "BBB.json", make_bbb())
+    _write_json(out_dir_p / "DSSM.json", make_dssm())
+    _write_json(out_dir_p / "VRNN.json", make_vrnn())
+    _write_json(out_dir_p / "DeepEns.json", make_deep_ens())
+    _write_json(out_dir_p / "MC-DO.json", make_mcdo())
+    _write_json(out_dir_p / "LT_unstructured.json", make_lt_unstructured())
+    _write_json(out_dir_p / "LT_structured.json", make_lt_structured())
 
-    # per-model
-    _write_json(out_dir / "BBB.json", make_bbb())
-    _write_json(out_dir / "DSSM.json", make_dssm())
-    _write_json(out_dir / "VRNN.json", make_vrnn())
-    _write_json(out_dir / "DeepEns.json", make_deep_ens())
-    _write_json(out_dir / "MC-DO.json", make_mcdo())
-    _write_json(out_dir / "LT_unstructured.json", make_lt_unstructured())
-    _write_json(out_dir / "LT_structured.json", make_lt_structured())
-
+    return out_dir_p
 
 if __name__ == "__main__":
     """
@@ -236,16 +230,16 @@ if __name__ == "__main__":
     rows = []
 
     for stem, mcfg in model_cfgs.items():
-        run_cfg = dict(common_cfg)
-        run_cfg.update(mcfg)
+        mcfg["x_dim"] = common_cfg["data"]["x_dim"]
+        mcfg["y_dim"] = common_cfg["data"]["y_dim"]
 
-        model_name = run_cfg.get("model_name", "<unknown>")
-        structured = bool(run_cfg.get("structured", False))
+        model_name = mcfg["model_name"]
+        structured = bool(mcfg.get("structured", False))
 
-        model = build_model_from_cfg(run_cfg)
+        model = build_model_from_cfg(mcfg)
 
         total_params = count_parameters(model)
-        exclude = get_exclude_substrings(run_cfg)
+        exclude = get_exclude_substrings(mcfg)
         test_params = count_test_parameters(model, exclude_substrings=exclude)
 
         # Pretty model label (one line)

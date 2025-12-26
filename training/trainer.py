@@ -43,216 +43,19 @@ from torch.utils.data import DataLoader
 # -------------------- Models / data (same imports as the scripts) --------------------
 
 from data.synthetic_e1 import SyntheticE1
-
-from models.baselines.bbb import BBBMLP
-from models.baselines.deep_ensemble import DeepEnsemble
-from models.baselines.dssm import DSSM
-from models.baselines.mc_dropout import MCDropoutNet
-from models.baselines.mlp import MLP
-from models.baselines.vrnn import VRNN
-
-from models.latenttrack import LatentTrack
-from models.predictor_template import predictor_template
-
+from data.jena_climate import JenaClimate
 from utils.checkpoint import  save_single
 from utils.weights import WindowWeighter
-from utils.config_loader import load_common, load_model, load_all_models
-from utils.gen_config_e1_synthetic import make_common, make_bbb, make_mcdo, make_deep_ens, make_dssm, make_vrnn, make_lt_structured, make_lt_unstructured
+from utils.config_loader import load_common, load_all_models
+from utils.gen_config_e1_synthetic import create_synthetic_e1_config_json
+from utils.gen_config_jena_climate import create_jena_climate_config_json
 from utils.model_builders import build_model_from_cfg
-
+from utils.beta_schedule import BetaSchedule
 from utils.gen_figs import save_update_loss_curve
-
-def _cfg_get(cfg, key: str, default=None):
-    """Works for dict configs or argparse/SimpleNamespace configs."""
-    if cfg is None:
-        return default
-    if isinstance(cfg, dict):
-        return cfg.get(key, default)
-    return getattr(cfg, key, default)
-
-def _epoch_seed(cfg, ep: int, jump: int = 1) -> int:
-    """Deterministic new stream per epoch."""
-    return int(_cfg_get(cfg, "seed", 0)) + (ep - 1) * jump
-
-
-def _ensure_BND(x: torch.Tensor) -> torch.Tensor:
-    # Accept (B,D) -> (B,1,D)
-    # Accept (B,N,D) -> unchanged
-    assert x.dim() in (2, 3), f"Expected 2D or 3D tensor, got {x.shape}"
-    return x.unsqueeze(1) if x.dim() == 2 else x
-
-def moment_match(mu_samps: torch.Tensor, var_samps: torch.Tensor):
-    mean = mu_samps.mean(dim=0)                       # (B,D)
-    var_ale = var_samps.mean(dim=0)                   # (B,D)
-    var_epi = mu_samps.var(dim=0, unbiased=False)     # (B,D)
-    var_total = var_ale + var_epi
-    return mean, var_total, var_ale, var_epi
-
-def gaussian_log_prob(y: torch.Tensor, mu: torch.Tensor, var: torch.Tensor):
-    # y, mu, var are (B,D)
-    return -0.5 * (math.log(2 * math.pi) + torch.log(var) + (y - mu).pow(2) / var).sum(dim=-1)  # (B,)
-
-def _as_Nt_Dy(y: torch.Tensor) -> torch.Tensor:
-    """Coerce y to (N_t, D_y) from (N_t, D_y) or (1, N_t, D_y)."""
-    if y.ndim == 3:
-        if y.shape[0] != 1:
-            raise ValueError(f"y is 3D but first dim must be 1: got {y.shape}")
-        y = y.squeeze(0)
-    elif y.ndim != 2:
-        raise ValueError(f"y must be (N_t,Dy) or (1,N_t,Dy), got {y.shape}")
-    return y
-
-def mixture_nll_per_point(
-    y: torch.Tensor,
-    mu_samps: torch.Tensor,
-    var_samps: torch.Tensor,
-    eps: float = 1e-12,
-) -> torch.Tensor:
-    """
-    Per-point mixture NLL (each point has its own mixture).
-
-    mu_samps : (K, N_t, D_y)
-    var_samps: (K, N_t, D_y)
-    y        : (N_t, D_y) or (1, N_t, D_y)
-
-    Returns:
-      nll_points: (N_t,)
-        nll_points[i] = -log( (1/K) * sum_k N(y_i | mu_{k,i}, var_{k,i}) )
-    """
-    if mu_samps.ndim != 3 or var_samps.ndim != 3:
-        raise ValueError(f"mu_samps/var_samps must be (K,N_t,Dy); got {mu_samps.shape}, {var_samps.shape}")
-    if mu_samps.shape != var_samps.shape:
-        raise ValueError(f"mu_samps {mu_samps.shape} != var_samps {var_samps.shape}")
-
-    y = _as_Nt_Dy(y)
-    K, N_t, D_y = mu_samps.shape
-    if y.shape != (N_t, D_y):
-        raise ValueError(f"y {y.shape} incompatible with (K,N_t,Dy)=({K},{N_t},{D_y})")
-
-    var = var_samps.clamp_min(eps)
-    yK = y.unsqueeze(0)  # (1,N_t,Dy) -> broadcast to (K,N_t,Dy)
-
-    logp = -0.5 * (
-        math.log(2 * math.pi)
-        + torch.log(var)
-        + (yK - mu_samps).pow(2) / var
-    ).sum(dim=-1)  # (K, N_t)
-
-    logp_mix = torch.logsumexp(logp, dim=0) - math.log(K)  # (N_t,)
-    return -logp_mix
-
-def mixture_nll_joint_set(
-    y: torch.Tensor,
-    mu_samps: torch.Tensor,
-    var_samps: torch.Tensor,
-    eps: float = 1e-12,
-    reduce: str = "sum",  # "sum" returns scalar set NLL; "mean" returns scalar / N_t
-) -> torch.Tensor:
-    """
-    Joint-set mixture NLL (one component/sample k explains the entire set jointly).
-
-    p(Y_set) = (1/K) * sum_k prod_i N(y_i | mu_{k,i}, var_{k,i})
-
-    mu_samps : (K, N_t, D_y)
-    var_samps: (K, N_t, D_y)
-    y        : (N_t, D_y) or (1, N_t, D_y)
-
-    Returns:
-      scalar NLL for the whole set (optionally normalized by N_t if reduce="mean").
-    """
-    if mu_samps.ndim != 3 or var_samps.ndim != 3:
-        raise ValueError(f"mu_samps/var_samps must be (K,N_t,Dy); got {mu_samps.shape}, {var_samps.shape}")
-    if mu_samps.shape != var_samps.shape:
-        raise ValueError(f"mu_samps {mu_samps.shape} != var_samps {var_samps.shape}")
-
-    y = _as_Nt_Dy(y)
-    K, N_t, D_y = mu_samps.shape
-    if y.shape != (N_t, D_y):
-        raise ValueError(f"y {y.shape} incompatible with (K,N_t,Dy)=({K},{N_t},{D_y})")
-
-    var = var_samps.clamp_min(eps)
-    yK = y.unsqueeze(0)  # (1,N_t,Dy) -> broadcast to (K,N_t,Dy)
-
-    logp = -0.5 * (
-        math.log(2 * math.pi)
-        + torch.log(var)
-        + (yK - mu_samps).pow(2) / var
-    ).sum(dim=-1)  # (K, N_t)
-
-    logp_set = logp.sum(dim=1)  # (K,)  product over points -> sum in log space
-    logp_mix_set = torch.logsumexp(logp_set, dim=0) - math.log(K)  # scalar log p(Y_set)
-
-    nll = -logp_mix_set
-    if reduce == "sum":
-        return nll
-    elif reduce == "mean":
-        return nll / max(N_t, 1)
-    else:
-        raise ValueError(f"reduce must be 'sum' or 'mean', got {reduce}")
-
-def _seed_all(seed: int) -> None:
-    seed = int(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-
-
-@dataclass
-class TrainReturn:
-    """Lightweight return object for scripts/tests."""
-    model: Any
-    optimizer: Optional[Any]
-    logs: Dict[str, float]
-    test_metrics: Dict[str, float]
-    ckpt_path: Optional[Path] = None
-
-
-@dataclass
-class BetaSchedule:
-    """
-    KL beta schedule driven by optimizer update steps.
-
-    Usage:
-        sched = BetaSchedule(kind="linear", beta_max=1.0, warmup_updates=200)
-        beta_u = sched(update_step)
-    """
-    kind: str = "constant"     # ["constant","linear","cosine","sigmoid"]
-    beta_max: float = 1.0
-    warmup_updates: int = 0    # number of optimizer steps to reach beta_max
-    beta_min: float = 0.0      # usually 0
-    sigmoid_k: float = 10.0    # steepness for sigmoid
-
-    def __call__(self, update_step: int) -> float:
-        u = int(update_step)
-        if self.kind == "constant" or self.warmup_updates <= 0:
-            return float(self.beta_max)
-
-        # progress in [0,1]
-        p = min(max(u / float(self.warmup_updates), 0.0), 1.0)
-
-        if self.kind == "linear":
-            beta = self.beta_min + (self.beta_max - self.beta_min) * p
-
-        elif self.kind == "cosine":
-            # slow start, smooth finish
-            beta = self.beta_min + (self.beta_max - self.beta_min) * 0.5 * (1.0 - math.cos(math.pi * p))
-
-        elif self.kind == "sigmoid":
-            # centered sigmoid in [0,1]
-            # map p∈[0,1] -> s∈[-1,1]
-            s = 2.0 * p - 1.0
-            # sigmoid squashed to [0,1]
-            q = 1.0 / (1.0 + math.exp(-self.sigmoid_k * s))
-            beta = self.beta_min + (self.beta_max - self.beta_min) * q
-
-        else:
-            raise ValueError(f"Unknown beta schedule kind='{self.kind}'")
-
-        return float(beta)
+from utils.general import _ensure_BND, _seed_all
+from utils.metrics import moment_match, mixture_nll_joint_set, mixture_nll_per_point
+from utils.trainer_return import TrainReturn
+from utils.param_counter import count_parameters, count_test_parameters
 
 
 class Trainer:
@@ -267,21 +70,29 @@ class Trainer:
         config_path: Optional[Path] = None,
         model_list: Optional[List[str]] = None,
         auto_gen: bool = True,
-        save_path: Optional[str] = None,
+        save_dir: Optional[str] = None,
+        data_set: Optional[str] = None,
+        double: Optional[bool] = True,
     ):
-        # --------------------------------------------
-        # 0) pick default config dir and save path
-        # --------------------------------------------
+        # -----------------------------------------------------------
+        # 0) pick default config dir, save path, and experiment name
+        # -----------------------------------------------------------
         self.config_path = Path(config_path) if config_path is not None else Path("configs") / "e1_synthetic"
-        self.save_path = save_path
+        self.save_dir = save_dir
+        self.exp_name = data_set
+        self.double = double
 
         # --------------------------------------------
         # 1) auto-generate configs if needed
         # --------------------------------------------
+
         if auto_gen:
             common_fp = self.config_path / "common.json"
-            if (not self.config_path.exists()) or (not common_fp.exists()):
-                self._generate_configs(self.config_path)
+            path_logic = (not self.config_path.exists()) or (not common_fp.exists())
+            if path_logic and data_set == "synthetic_e1":
+                create_synthetic_e1_config_json(out_dir=str(self.config_path))
+            elif path_logic and data_set == "jena_climate": 
+                create_jena_climate_config_json(out_dir=str(self.config_path))
 
         # --------------------------------------------
         # 2) load common + model configs
@@ -301,7 +112,51 @@ class Trainer:
         # --------------------------------------------
         self._create_run_cfgs()
 
+        # --------------------------------------------
+        # 4) Create save folder
+        # --------------------------------------------
+
+        self._save_folder(data_set=data_set)
+
     # -------------------- helpers --------------------
+
+    def _print_param_count(self, model, cfg):
+        model_name = cfg.config_stem
+        if self._cfg_get(cfg, "config_stem") == "LT_structured":
+            exclude_substrings = ["prior"] 
+        elif self._cfg_get(cfg, "config_stem") == "LT_unstructured":
+            exclude_substrings = ["posterior", "transition"]
+        elif model_name == "DSSM":
+            exclude_substrings = ["post_net"]
+        else:
+            exclude_substrings = []
+        
+        total_param_count = count_parameters(model=model)
+        test_param_count = count_test_parameters(model=model, exclude_substrings=exclude_substrings)
+
+        print(f"{model_name} Total Parameter Count: {total_param_count}")
+        print(f"{model_name} Test Parameter Count: {test_param_count}")
+
+    def _save_folder(self, data_set):
+        save_dir = getattr(self, "save_dir", None)
+        experiment = data_set if data_set is not None else self.common_dict.get("experiment", "experiment")
+
+        if save_dir is not None:
+            save_path_p = Path(save_dir)
+
+            # --- make experiment folder unique at the EXPERIMENT level ---
+            save_folder = save_path_p / experiment
+            if save_folder.exists():
+                n = 1
+                while (save_path_p / f"{experiment}_({n})").exists():
+                    n += 1
+                experiment = f"{experiment}_({n})"
+                save_folder = save_path_p / experiment
+        else:
+            save_folder = None
+
+        self.save_folder = save_folder if save_folder is not None else None
+
 
     def _create_run_cfgs(self) -> None:
         """
@@ -393,59 +248,139 @@ class Trainer:
             self.run_cfgs[stem] = SimpleNamespace(**run_cfg)
 
 
-
     @staticmethod
-    def _generate_configs(out_dir: Path) -> None:
-        """Generate common.json + per-model jsons (no CLI parsing, pure function calls)."""
-        out_dir.mkdir(parents=True, exist_ok=True)
+    def _cfg_get(cfg, key: str, default=None):
+        """Works for dict configs or argparse/SimpleNamespace configs."""
+        if cfg is None:
+            return default
+        if isinstance(cfg, dict):
+            return cfg.get(key, default)
+        return getattr(cfg, key, default)
 
-        def _write(p: Path, obj: Dict[str, Any]) -> None:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(obj, indent=2))
-            print(f"[trainer] wrote {p}")
 
-        # common + models (using gen_config's maker functions) 【turn17file0†L16-L111】
-        _write(out_dir / "common.json", make_common())
-        _write(out_dir / "BBB.json", make_bbb())
-        _write(out_dir / "DSSM.json", make_dssm())
-        _write(out_dir / "VRNN.json", make_vrnn())
-        _write(out_dir / "DeepEns.json", make_deep_ens())
-        _write(out_dir / "MC-DO.json", make_mcdo())
-        _write(out_dir / "LT_unstructured.json", make_lt_unstructured())
-        _write(out_dir / "LT_structured.json", make_lt_structured())
+    def _epoch_seed(self, cfg, ep: int, jump: int = 1) -> int:
+        """Deterministic new stream per epoch."""
+        return int(self._cfg_get(cfg, "seed", 0)) + (ep - 1) * jump
 
     # -------------------- Data helpers --------------------
 
-    def materialize_stream(self, cfg, *, T: int | None = None, seed: int | None = None):
+    def _dataset_name(self, cfg) -> str:
+        # Prefer an explicit cfg field if you add it; fallback to self.exp_name
+        ds = str(self._cfg_get(cfg, "data_set", self._cfg_get(cfg, "dataset", self.exp_name or ""))).lower()
+        return ds
+
+    def _make_dataset(self, cfg, *, split: str, T: int | None = None, seed: int | None = None):
+        ds_name = self._dataset_name(cfg)
+
+        if ds_name in ("synthetic_e1", "synthetic", "e1"):
+            T = int(T if T is not None else self._cfg_get(cfg, "T"))
+            seed = int(seed if seed is not None else self._cfg_get(cfg, "seed", 0))
+            N_t = int(self._cfg_get(cfg, "N_t", 1))
+            return SyntheticE1(T=T, seed=seed, N_t=N_t, double=self.double)
+
+        if ds_name in ("jena_climate", "jena"):
+            root = str(self._cfg_get(cfg, "jena_root", self._cfg_get(cfg, "root", "data/jena_climate")))
+            target_col = str(self._cfg_get(cfg, "jena_target_col", self._cfg_get(cfg, "target_col", "T (degC)")))
+            drop_cols = tuple(self._cfg_get(cfg, "jena_drop_cols", self._cfg_get(cfg, "drop_cols", ("Date Time",))))
+            horizon = int(self._cfg_get(cfg, "jena_horizon", self._cfg_get(cfg, "horizon", 1)))
+            downsample = int(self._cfg_get(cfg, "jena_downsample", self._cfg_get(cfg, "downsample", 1)))
+            standardize = bool(self._cfg_get(cfg, "jena_standardize", self._cfg_get(cfg, "standardize", True)))
+
+            train_frac = float(self._cfg_get(cfg, "train_split_frac", self._cfg_get(cfg, "split_frac", 0.7)))
+            N_t = int(self._cfg_get(cfg, "N_t", 1))
+
+            mode = "train" if str(split).lower() == "train" else "eval"
+
+            return JenaClimate(
+                root=root,
+                mode=mode,
+                train_frac=train_frac,
+                target_col=target_col,
+                drop_cols=drop_cols,
+                horizon=horizon,
+                N_t=N_t,
+                downsample=downsample,
+                standardize=standardize,
+                double=self.double,
+            )
+
+        raise ValueError(f"Unknown dataset '{ds_name}'. Expected synthetic_e1 or jena_climate.")
+
+
+
+    def materialize_stream(self, cfg, *, T: int | None = None, seed: int | None = None, split: str = "train"):
         """
         Materialize one stream:
         x_seq: (T, N_t, D_x)
         y_seq: (T, N_t, D_y)
+        For Jena: materializes first T sets from the chosen split.
         """
-        T = int(T if T is not None else _cfg_get(cfg, "T"))
-        seed = int(seed if seed is not None else _cfg_get(cfg, "seed", 0))
-        N_t = int(_cfg_get(cfg, "N_t", 1))
+        ds_name = self._dataset_name(cfg)
+        N_t = int(self._cfg_get(cfg, "N_t", 1))
 
-        ds = SyntheticE1(T=T, seed=seed, N_t=N_t)
+        # Synthetic uses T/seed directly; Jena uses split + optional truncation T
+        if ds_name in ("synthetic_e1", "synthetic", "e1"):
+            T = int(T if T is not None else self._cfg_get(cfg, "T"))
+        else:
+            # For Jena, "T" means "number of yielded sets to take"
+            T = int(T if T is not None else self._cfg_get(cfg, "T"))
+
+        seed = int(seed if seed is not None else self._cfg_get(cfg, "seed", 0))
+
+        ds = self._make_dataset(cfg, split=split, T=T, seed=seed)
         loader = DataLoader(ds, batch_size=1, num_workers=0)
 
         xs, ys = [], []
-        for x, y, _t in loader:
+        for i, batch in enumerate(loader):
+            # batch can be (x,y,t) or (x,y,t,reg_id)
+            if len(batch) < 3:
+                raise ValueError(f"Expected batch of len>=3, got len={len(batch)}")
+            x, y, _t = batch[0], batch[1], batch[2]
+
             x = _ensure_BND(x)  # (1,N_t,Dx)
             y = _ensure_BND(y)  # (1,N_t,Dy)
             xs.append(x.squeeze(0))
             ys.append(y.squeeze(0))
+
+            if len(xs) >= T:
+                break
+
+        if len(xs) == 0:
+            raise RuntimeError(f"materialize_stream got 0 batches. dataset={ds_name}, split={split}, T={T}")
 
         x_seq = torch.stack(xs, dim=0)
         y_seq = torch.stack(ys, dim=0)
         return x_seq, y_seq
 
 
+    # def materialize_stream(self, cfg, *, T: int | None = None, seed: int | None = None):
+    #     """
+    #     Materialize one stream:
+    #     x_seq: (T, N_t, D_x)
+    #     y_seq: (T, N_t, D_y)
+    #     """
+    #     T = int(T if T is not None else self._cfg_get(cfg, "T"))
+    #     seed = int(seed if seed is not None else self._cfg_get(cfg, "seed", 0))
+    #     N_t = int(self._cfg_get(cfg, "N_t", 1))
+
+    #     ds = SyntheticE1(T=T, seed=seed, N_t=N_t)
+    #     loader = DataLoader(ds, batch_size=1, num_workers=0)
+
+    #     xs, ys = [], []
+    #     for x, y, _t in loader:
+    #         x = _ensure_BND(x)  # (1,N_t,Dx)
+    #         y = _ensure_BND(y)  # (1,N_t,Dy)
+    #         xs.append(x.squeeze(0))
+    #         ys.append(y.squeeze(0))
+
+    #     x_seq = torch.stack(xs, dim=0)
+    #     y_seq = torch.stack(ys, dim=0)
+    #     return x_seq, y_seq
 
     # -------------------- Eval helpers (mirrors scripts) --------------------
 
     @torch.no_grad()
-    def eval_regression(self, model: nn.Module, save_folder: Path | None, eval_cfg=None) -> Dict[str, Any]:
+    def eval_regression_static(self, model: nn.Module, save_folder: Path | None, eval_cfg=None) -> Dict[str, Any]:
         """
         Returns a FLAT dict of numpy arrays + python scalars (int/float), ready for np.savez.
 
@@ -471,18 +406,28 @@ class Trainer:
         """
         cfg = eval_cfg  # dict or namespace
 
-        device = _cfg_get(cfg, "device", "cuda" if torch.cuda.is_available() else "cpu")
-        T_eval = int(_cfg_get(cfg, "T_eval", _cfg_get(cfg, "T")))
-        seed_eval = int(_cfg_get(cfg, "seed_eval", int(_cfg_get(cfg, "seed", 0)) + 10_000))
-        N_t = int(_cfg_get(cfg, "N_t", 1))
-        K_eval = int(_cfg_get(cfg, "K_eval", _cfg_get(cfg, "K", 1)))
+        device = self._cfg_get(cfg, "device", "cuda" if torch.cuda.is_available() else "cpu")
+        T_eval = cfg.T_eval
+        seed_eval = cfg.seed_eval
+        N_t = cfg.N_t
+        K_eval = cfg.K_eval
+        print_every = cfg.print_every
 
         # DeepEnsemble uses M regardless; others use K_eval
         K = int(getattr(model, "M", K_eval))
 
         model.eval()
-        ds = SyntheticE1(T=T_eval, seed=seed_eval, N_t=N_t)
+        # Jena: we only support train/eval. Treat anything non-train as eval.
+        eval_split = str(self._cfg_get(cfg, "eval_split", "eval")).lower()
+        split = "train" if eval_split == "train" else "eval"
+        ds = self._make_dataset(cfg, split=split, T=T_eval, seed=seed_eval)
         loader = DataLoader(ds, batch_size=1, num_workers=0)
+        try:
+            num_data = len(loader.dataset)
+        except (TypeError, AttributeError):
+            # This triggers if __len__ is not implemented 
+            # or the object doesn't support it
+            num_data = T_eval
 
         # --- storage per time step (store as torch CPU first, convert once at end) ---
         ts: List[int] = []
@@ -516,7 +461,26 @@ class Trainer:
         sum_cov2 = 0.0
         n_steps = 0
 
-        for x, y, t in loader:
+        reg_ids: List[int] = []  # only populated if dataset provides regimes
+
+        for batch in loader:
+            # batch can be (x,y,t) or (x,y,t,reg_id)
+            if len(batch) < 3:
+                raise ValueError(f"Expected batch len>=3, got len={len(batch)}")
+            x, y, t = batch[0], batch[1], batch[2]
+            reg_id = batch[3] if len(batch) >= 4 else None
+
+            t_i = int(t.item()) if torch.is_tensor(t) else int(t)
+
+            if t_i > T_eval:
+                break
+
+            if reg_id is not None:
+                reg_ids.append(int(reg_id.item()) if torch.is_tensor(reg_id) else int(reg_id))
+
+            if (t_i % print_every) == 0:
+                print(f"[{cfg.config_stem}][EVAL] t = {t_i}/{num_data}")
+
             x = _ensure_BND(x.to(device))  # (1, N_t, D_x)
             y = _ensure_BND(y.to(device))  # (1, N_t, D_y)
 
@@ -564,7 +528,7 @@ class Trainer:
             cov2 = (err <= 2.0 * sigma).float().mean()    # scalar
 
             # ---- store (CPU tensors) ----
-            ts.append(int(t.item()) if torch.is_tensor(t) else int(t))
+            ts.append(int(t_i) if torch.is_tensor(t) else int(t))
             x_T.append(x_nt.detach().cpu())
             y_T.append(y_nt.detach().cpu())
 
@@ -650,6 +614,10 @@ class Trainer:
             "series__cov2": series_cov2,
         }
 
+        # If the dataset provides regime labels (SyntheticE1), store them as a per-step series.
+        if len(reg_ids) == len(ts) and len(reg_ids) > 0:
+            out["series__regime_id"] = np.asarray(reg_ids, dtype=np.int64)
+
         print(
             f"[test] MSE {out['mse']:.4f} | RMSE {out['rmse']:.4f} | "
             f"NLL(pt) {out['nll_pt']:.4f} | NLL(set) {out['nll_set']:.4f} | "
@@ -691,15 +659,25 @@ class Trainer:
         """
         cfg = eval_cfg
 
-        device = _cfg_get(cfg, "device", "cuda" if torch.cuda.is_available() else "cpu")
-        T_eval = int(_cfg_get(cfg, "T_eval", _cfg_get(cfg, "T")))
-        seed_eval = int(_cfg_get(cfg, "seed_eval", int(_cfg_get(cfg, "seed", 0)) + 10_000))
-        N_t = int(_cfg_get(cfg, "N_t", 1))
-        K_eval = int(_cfg_get(cfg, "K_eval", _cfg_get(cfg, "K", 1)))
+        device = self._cfg_get(cfg, "device", "cuda" if torch.cuda.is_available() else "cpu")
+        T_eval = cfg.T_eval
+        seed_eval = cfg.seed_eval
+        N_t = cfg.N_t
+        K_eval = cfg.K_eval
+        print_every = cfg.print_every
 
         model.eval()
-        ds = SyntheticE1(T=T_eval, seed=seed_eval, N_t=N_t)
+        # Jena: we only support train/eval. Treat anything non-train as eval.
+        eval_split = str(self._cfg_get(cfg, "eval_split", "eval")).lower()
+        split = "train" if eval_split == "train" else "eval"
+        ds = self._make_dataset(cfg, split=split, T=T_eval, seed=seed_eval)
         loader = DataLoader(ds, batch_size=1, num_workers=0)
+        try:
+            num_data = len(loader.dataset)
+        except (TypeError, AttributeError):
+            # This triggers if __len__ is not implemented 
+            # or the object doesn't support it
+            num_data = T_eval
 
         # --- init filter state ---
         h = model.init_state(batch_size=1, device=device)
@@ -736,7 +714,26 @@ class Trainer:
         sum_cov2 = 0.0
         n_steps = 0
 
-        for x, y, t in loader:
+        reg_ids: List[int] = []  # only populated if dataset provides regimes
+
+        for batch in loader:
+            # batch can be (x,y,t) or (x,y,t,reg_id)
+            if len(batch) < 3:
+                raise ValueError(f"Expected batch len>=3, got len={len(batch)}")
+            x, y, t = batch[0], batch[1], batch[2]
+            reg_id = batch[3] if len(batch) >= 4 else None
+
+            t_i = int(t.item()) if torch.is_tensor(t) else int(t)
+
+            if t_i > T_eval:
+                break
+
+            if reg_id is not None:
+                reg_ids.append(int(reg_id.item()) if torch.is_tensor(reg_id) else int(reg_id))
+
+            if (t_i % print_every) == 0:
+                print(f"[{cfg.config_stem}][EVAL] t = {t_i}/{num_data}")
+
             x = _ensure_BND(x.to(device))  # (1, N_t, D_x)
             y = _ensure_BND(y.to(device))  # (1, N_t, D_y)
 
@@ -785,7 +782,7 @@ class Trainer:
             cov2 = (err <= 2.0 * sigma).float().mean()                                   # scalar
 
             # store (CPU tensors)
-            ts.append(int(t.item()) if torch.is_tensor(t) else int(t))
+            ts.append(int(t_i) if torch.is_tensor(t) else int(t))
             x_T.append(x_nt.detach().cpu())
             y_T.append(y_nt.detach().cpu())
 
@@ -875,6 +872,11 @@ class Trainer:
             "series__cov2": series_cov2,
         }
 
+        # If the dataset provides regime labels (SyntheticE1), store them as a per-step series.
+        if len(reg_ids) == len(ts) and len(reg_ids) > 0:
+            out["series__regime_id"] = np.asarray(reg_ids, dtype=np.int64)
+
+
         print(
             f"[test][VRNN stateful] MSE {out['mse']:.4f} | RMSE {out['rmse']:.4f} | "
             f"NLL(pt) {out['nll_pt']:.4f} | NLL(set) {out['nll_set']:.4f} | "
@@ -906,7 +908,7 @@ class Trainer:
     
     # ======================= TRAIN STATIC =======================================
     
-    def train_static(self, model_key: str) -> TrainReturn:
+    def train_static(self, model_key: str, double: Optional[bool] = True) -> TrainReturn:
         """
         Unified training loop for *static* baselines:
         - "MC-DO"   (MC Dropout)
@@ -921,28 +923,37 @@ class Trainer:
         """
         if model_key not in self.run_cfgs:
             raise KeyError(f"Unknown stem '{model_key}'. Available: {list(self.run_cfgs.keys())}")
-        cfg = self.run_cfgs[model_key]
+        cfg = self.run_cfgs.get(model_key)
+        if cfg is None:
+            raise KeyError(f"run_cfgs has no entry for model_key='{model_key}'")
 
         model_name = str(getattr(cfg, "model_name", model_key))
         if model_name not in ("MC-DO", "DeepEns", "BBB"):
             raise ValueError(f"train_static_baseline only supports MC-DO/DeepEns/BBB, got model_name={model_name}")
 
+        double = self.double
         device = "cuda" if torch.cuda.is_available() else "cpu"
         seed = int(cfg.seed)
         _seed_all(seed)
 
-        save_path = self.save_path
-        if save_path is not None:
-            experiment = cfg.experiment
-            # keep folder name consistent with your stems
-            save_folder = os.path.join(save_path, experiment, "seed_" + str(seed), model_key)
+        save_folder = getattr(self, "save_folder", None)
+        model_name = str(getattr(cfg, "model_name", model_key))
+
+        if save_folder is not None:
+            save_folder = Path(save_folder)
+            save_folder = save_folder / f"seed_{seed}" / model_name
         else:
             save_folder = None
 
         # IMPORTANT: build from the merged run cfg so x_dim/y_dim/N_t are available.
         # cfg is a SimpleNamespace; build_model_from_cfg expects a dict.
         model = build_model_from_cfg(vars(cfg)).to(device)
+        if double:
+            model = model.double()
         opt = torch.optim.Adam(model.parameters(), lr=float(cfg.lr))
+
+        # Print parameter count
+        self._print_param_count(model, cfg)
 
         K = int(getattr(cfg, "K_train", 1))       # used by MC-DO + BBB; ignored by DeepEns
         W = int(cfg.window)
@@ -969,6 +980,7 @@ class Trainer:
             recency_lambda=getattr(cfg, "recency_lambda", 1.0),
             surprise_alpha=getattr(cfg, "surprise_alpha", 1.0),
             ema_alpha=getattr(cfg, "ema_alpha", 0.9),
+            double=double,
         )
 
         # ----------------- bookkeeping -----------------
@@ -980,7 +992,7 @@ class Trainer:
         update_step = 0
 
         for ep in range(1, int(cfg.epochs) + 1):
-            x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
+            x_seq, y_seq = self.materialize_stream(cfg, seed=self._epoch_seed(cfg, ep))
             x_seq = x_seq.to(device)
             y_seq = y_seq.to(device)
             T = x_seq.shape[0]
@@ -1009,6 +1021,7 @@ class Trainer:
                 nlls: List[torch.Tensor] = []
                 kls: List[torch.Tensor] = []      # BBB only
                 elbos: List[torch.Tensor] = []    # BBB only
+                beta_u = beta_scheduler(update_step)
 
                 for u in range(start, end):
                     x_u = x_seq[u : u + 1]  # (1,N_t,Dx)
@@ -1081,8 +1094,6 @@ class Trainer:
                         else:
                             assert kl_u.dim() == 0, f"Unexpected kl_u shape: {tuple(kl_u.shape)}"
 
-                        
-                        beta_u = beta_scheduler(update_step)
                         elbo_u = -(nll_u + beta_u * kl_u)
 
                         kls.append(kl_u)
@@ -1156,12 +1167,27 @@ class Trainer:
             save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
             model_path = save_folder.joinpath("model.pt")
+            # Save meta-data
+            meta = {
+            "experiment": getattr(cfg, "experiment", ""),
+            "seed": int(getattr(cfg, "seed", 0)),
+            "model_name": model_name,
+            "model_key": model_key,
+            "K_train": int(getattr(cfg, "K_train", 1)),
+            "K_eval": int(getattr(cfg, "K_eval", getattr(cfg, "K", 1))),
+            "T": int(getattr(cfg, "T", 0)),
+            "T_eval": int(getattr(cfg, "T_eval", getattr(cfg, "T", 0))),
+            "N_t": int(getattr(cfg, "N_t", 1)),
+            }
+            (save_folder / "run_meta.json").write_text(json.dumps(meta, indent=2))
+            # Save loss curve for diagnostic
             save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates",
                                 title=f"{model_key} per-update diagnostics")
+            # Save model.pt
             save_single(model_path, model, opt, args=cfg, metrics=last_logs, epoch=int(cfg.epochs))
             print(f"[{model_key}] Saved checkpoint: {save_folder}")
 
-        test_metrics = self.eval_regression(model, save_folder, eval_cfg=cfg)
+        test_metrics = self.eval_regression_static(model, save_folder, eval_cfg=cfg)
         return TrainReturn(model=model, optimizer=opt, logs=last_logs, test_metrics=test_metrics, ckpt_path=save_folder)
 
 
@@ -1179,25 +1205,27 @@ class Trainer:
         update_state(h_prev, x_t, y_t, K=1) -> h_next
         elbo_step(h_prev, x_t, y_t, beta, K) -> (loss, stats, h_next)
         """
+        if model_key not in self.run_cfgs:
+            raise KeyError(f"Unknown stem '{model_key}'. Available: {list(self.run_cfgs.keys())}")
         cfg = self.run_cfgs.get(model_key)
         if cfg is None:
             raise KeyError(f"run_cfgs has no entry for model_key='{model_key}'")
 
+        double = self.double
         device = "cuda" if torch.cuda.is_available() else "cpu"
         seed = int(getattr(cfg, "seed", 0))
         _seed_all(seed)
 
         # ---------------- save folder ----------------
-        save_path = getattr(self, "save_path", None)
-        experiment = getattr(cfg, "experiment", "experiment")
+        save_folder = getattr(self, "save_folder", None)
         model_name = str(getattr(cfg, "model_name", model_key))
-
         structured = bool(getattr(cfg, "structured", False))
-        if save_path is not None:
-            save_folder = os.path.join(save_path, experiment, f"seed_{seed}", model_name)
-            # keep LT naming if you want it:
+
+        if save_folder is not None:
+            save_folder = Path(save_folder)
+            save_folder = save_folder / f"seed_{seed}" / model_name
             if "LT" in model_name.upper() or "LATENTTRACK" in model_name.lower() or hasattr(cfg, "structured"):
-                save_folder = save_folder + ("_structured" if structured else "_unstructured")
+                save_folder = Path(str(save_folder) + ("_structured" if structured else "_unstructured"))
         else:
             save_folder = None
 
@@ -1240,8 +1268,13 @@ class Trainer:
             raise ValueError(f"Unknown training_style='{train_style}'. Use exact|chunk|approx.")
 
         # ---------------- model/opt ----------------
-        model = build_model_from_cfg(self.model_dict[model_key]).to(device)
+        model = build_model_from_cfg(vars(cfg)).to(device)
+        if double:
+            model = model.double()
         opt = torch.optim.Adam(model.parameters(), lr=lr)
+
+        # Print parameter count
+        self._print_param_count(model, cfg)
 
         # ---------------- weighting ----------------
         weighter = WindowWeighter(
@@ -1249,6 +1282,7 @@ class Trainer:
             recency_lambda=getattr(cfg, "recency_lambda", 1.0),
             surprise_alpha=getattr(cfg, "surprise_alpha", 1.0),
             ema_alpha=getattr(cfg, "ema_alpha", 0.9),
+            double=double,
         )
 
         last_logs: Dict[str, float] = {}
@@ -1270,7 +1304,7 @@ class Trainer:
             weighter.reset()
 
             # New stream each epoch
-            x_seq, y_seq = self.materialize_stream(cfg, seed=_epoch_seed(cfg, ep))
+            x_seq, y_seq = self.materialize_stream(cfg, seed=self._epoch_seed(cfg, ep))
             x_seq = x_seq.to(device)
             y_seq = y_seq.to(device)
             T = int(x_seq.shape[0])
@@ -1329,7 +1363,7 @@ class Trainer:
 
                     if (update_step % print_every == 0) or (end == T):
                         print(
-                            f"[{model_name}][{train_style}] ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
+                            f"[{cfg.config_stem}][{train_style}] ep={ep}/{cfg.epochs} t={end}/{T} upd={update_step} "
                             f"loss={float(loss.item()):.4f} "
                             f"nll={float(np.mean(nlls_u)) if nlls_u else float('nan'):.4f} "
                             f"kl={float(np.mean(kls_u)) if kls_u else float('nan'):.4f}"
@@ -1385,7 +1419,7 @@ class Trainer:
 
                         if (update_step % print_every == 0) or do_window_end:
                             print(
-                                f"[{model_name}][{train_style}] ep={ep}/{cfg.epochs} t={t+1}/{T} upd={update_step} "
+                                f"[{cfg.config_stem}][{train_style}] ep={ep}/{cfg.epochs} t={t+1}/{T} upd={update_step} "
                                 f"loss={float(loss.item()):.4f} "
                                 f"nll={float(np.mean(nlls_acc)) if nlls_acc else float('nan'):.4f} "
                                 f"kl={float(np.mean(kls_acc)) if kls_acc else float('nan'):.4f}"
@@ -1455,7 +1489,7 @@ class Trainer:
 
                         if (update_step % print_every == 0):
                             print(
-                                f"[{model_name}][{train_style} micro] ep={ep}/{cfg.epochs} t={t+1}/{T} upd={update_step} "
+                                f"[{cfg.config_stem}][{train_style} micro] ep={ep}/{cfg.epochs} t={t+1}/{T} upd={update_step} "
                                 f"loss={float(loss_t.item()):.4f} nll={nll_t:.4f} kl={kl_t:.4f}"
                             )
 
@@ -1545,14 +1579,29 @@ class Trainer:
             save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
             model_path = save_folder / "model.pt"
-
+            # Save meta-data .json
+            meta = {
+            "experiment": getattr(cfg, "experiment", ""),
+            "seed": int(getattr(cfg, "seed", 0)),
+            "model_name": model_name,
+            "model_key": model_key,
+            "training_style": train_style,   # exact/chunk/stride
+            "structured": bool(structured),
+            "K_train": int(getattr(cfg, "K_train", 1)),
+            "K_eval": int(getattr(cfg, "K_eval", getattr(cfg, "K", 1))),
+            "T": int(getattr(cfg, "T", 0)),
+            "T_eval": int(getattr(cfg, "T_eval", getattr(cfg, "T", 0))),
+            "N_t": int(getattr(cfg, "N_t", 1)),
+            }
+            (save_folder / "run_meta.json").write_text(json.dumps(meta, indent=2))
+            # Save loss curve data for diagnostic
             save_update_loss_curve(
                 Path(save_folder),
                 trace,
                 fname_stem="loss_curve_updates",
                 title=f"{model_name} per-update diagnostics ({train_style})",
             )
-
+            # Save model.pt
             save_single(
                 model_path,
                 model,
@@ -1576,7 +1625,6 @@ class Trainer:
         )
 
 
-
 if __name__ == "__main__":
     from pathlib import Path
 
@@ -1590,16 +1638,24 @@ if __name__ == "__main__":
     # ------------------------------------------------------------
     model_list = ["LT_structured", "LT_unstructured", "VRNN", "DSSM", "MC-DO", "BBB", "DeepEns"] 
     # model_list = ["MC-DO", "DeepEns", "BBB"]
-    config_path = Path("configs") / "e1_synthetic"
+
+    data_set = "synthetic_e1"
+
+    if data_set == "jena_climate":
+        config_path = Path("configs") / "jena_climate"
+    elif data_set == "synthetic_e1":
+        config_path = Path("configs") / "e1_synthetic"
+
     auto_gen = True
-    save_path = "results"
+    save_dir = "results"
 
     # Init
     trainer = Trainer(
         config_path=config_path,
         model_list=model_list,
         auto_gen=auto_gen,
-        save_path=save_path,
+        save_dir=save_dir,
+        data_set=data_set,
     )
 
     # Train

@@ -11,12 +11,13 @@ class WindowWeighter:
     """
 
     def __init__(self, weighting="uniform", recency_lambda=1.0,
-                 surprise_alpha=1.0, ema_alpha=0.9):
+                 surprise_alpha=1.0, ema_alpha=0.9, double=True):
         self.weighting = (weighting or "uniform").lower()
         self.recency_lambda = float(recency_lambda)
         self.surprise_alpha = float(surprise_alpha)
         self.ema_alpha = float(ema_alpha)
         self.ema_prefix = None  # scalar float
+        self.dtype = torch.float64 if double else torch.float32
 
     def compute_weights(self, nll_list: torch.Tensor) -> torch.Tensor:
         """
@@ -27,7 +28,7 @@ class WindowWeighter:
         nll_seq = [float(v) for v in nll_list.detach().reshape(-1)]
         L = len(nll_seq)
         if L == 0:
-            return torch.empty(0, device=device)
+            return torch.empty(0, device=device, dtype=self.dtype)
 
         mode = self.weighting
         lam = self.recency_lambda
@@ -37,12 +38,12 @@ class WindowWeighter:
 
         # uniform
         if mode == "uniform":
-            return torch.ones(L, device=device)
+            return torch.ones(L, device=device, dtype=self.dtype)
 
         # fixed recency: w_j = λ^(L-1-j)
         if mode == "fixed_recency":
             ws = [lam ** (L - 1 - j) for j in range(L)]
-            return torch.tensor(ws, device=device)
+            return torch.tensor(ws, device=device, dtype=self.dtype)
 
         # surprise weighting
         eps = 1e-12
@@ -71,7 +72,7 @@ class WindowWeighter:
         # log-sum-exp normalize for numerical stability
         m = max(log_ws)
         ws = [math.exp(lw - m) for lw in log_ws]
-        return torch.tensor(ws, device=device)
+        return torch.tensor(ws, device=device, dtype=self.dtype)
 
     def reset(self):
         self.ema_prefix = None

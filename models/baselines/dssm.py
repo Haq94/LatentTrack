@@ -109,7 +109,7 @@ class DSSM(nn.Module):
 
     def init_state(self, batch_size: int, device=None) -> torch.Tensor:
         device = device or next(self.parameters()).device
-        return torch.zeros(batch_size, self.h_dim, device=device)
+        return torch.zeros(batch_size, self.h_dim, device=device, dtype=torch.float64)
 
     def elbo_step(
         self,
