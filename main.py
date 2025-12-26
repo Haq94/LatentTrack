@@ -23,7 +23,7 @@ def synthetic_e1_exp(metric_path: Optional[str] = None):
             model_list=["LT_structured", "LT_unstructured", "VRNN", "DSSM", "MC-DO", "BBB", "DeepEns"],
             auto_gen=False,             # configs already written
             save_dir="results",
-            data_set="e1_synthetic",              # let common.json control name OR set here
+            data_set="synthetic_e1",              # let common.json control name OR set here
         )
         out = trainer.train()
     else:
@@ -45,7 +45,8 @@ def jena_climate_exp(metric_path: Optional[str] = None) -> Path:
         trainer = Trainer(
             config_path=cfg_dir,
             auto_gen=False,
-            save_path="results",
+            save_dir="results",
+            data_set="jena_climate",  
         )
         out = trainer.train()
     else:
@@ -69,13 +70,15 @@ def jena_climate_ablation_kl_warmup():
 
 def run():
     p = argparse.ArgumentParser()
-    p.add_argument("--exp", choices=["e1_synthetic", "jena_climate", "all"], default="e1_synthetic")
+    p.add_argument("--exp", choices=["synthetic_e1", "jena_climate", "all"], default="all")
     args = p.parse_args()
 
     if args.exp in ("e1_synthetic", "all"):
         synthetic_e1_exp()
     if args.exp in ("jena_climate", "all"):
         jena_climate_exp()
+
+    print('Experiment complete')
 
 if __name__ == "__main__":
     run()

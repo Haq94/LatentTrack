@@ -29,19 +29,20 @@ def make_common() -> Dict[str, Any]:
         },
         "train": {
             "split_frac": 0.7,
-            "horizon": 1,
-            "T": 20,             # Maximum number of samples used for training (only used for smoke test)
-            "epochs": 1,
-            "window": 10,      # 256
-            "stride": 3,       # 32
+            "horizon": 6,
+            "downsample": 6,
+            "T": np.inf,             # Maximum number of samples used for training (only used for smoke test)
+            "epochs": 5,
+            "window": 256,      # 256
+            "stride": 32,       # 32
             "seed": 0,
-            "lr": 2e-3,
+            "lr": 1e-4,
             "grad_clip": 1.0,
 
             # Beta scheduler
             "beta_scheduler": "linear",
             "beta_max": 1.0,
-            "beta_warmup_update": 200,
+            "beta_warmup_update": 512,
 
             # If you’re using window weighting across baselines/LT
             "weighting": "fixed_recency",  # ["uniform", "fixed_recency", "surprise"]
@@ -59,8 +60,9 @@ def make_common() -> Dict[str, Any]:
             "print_every": 10,
         },
         "eval": {
-            "horizon": 1,
-            "T_eval": 10,         # Maximum number of samples used for eval (only used for smoke test)
+            "horizon": 6,
+            "downsample": 6,
+            "T_eval": np.inf,         # Maximum number of samples used for eval (only used for smoke test)
             "seed_eval": 1234,
             "K_eval": 100,
         },
@@ -79,10 +81,10 @@ def make_bbb() -> Dict[str, Any]:
 def make_dssm() -> Dict[str, Any]:
     return {
         "model_name": "DSSM",
-        "state_dim": 16,
-        "z_dim": 32,
-        "embed_dim": 65,
-        "mlp_dim": 67,
+        "state_dim": 64,
+        "z_dim": 8,
+        "embed_dim": 20,
+        "mlp_dim": 20,
         "post_hidden_dim": 16,
     }
 
@@ -90,10 +92,10 @@ def make_dssm() -> Dict[str, Any]:
 def make_vrnn() -> Dict[str, Any]:
     return {
         "model_name": "VRNN",
-        "state_dim": 16,
-        "z_dim": 32,
-        "latent_dim": 52,
-        "hidden_dim": 52,
+        "state_dim": 64,
+        "z_dim": 8,
+        "latent_dim": 12,
+        "hidden_dim": 12,
     }
 
 
@@ -118,13 +120,13 @@ def make_lt_unstructured() -> Dict[str, Any]:
         "model_name": "LT",
         "structured": False,
 
-        "enc_dim": 17,
-        "state_dim": 16,
-        "pred_hidden": 14,
-        "z_dim": 32,
+        "enc_dim": 11,
+        "state_dim": 64,
+        "pred_hidden": 10,
+        "z_dim": 8,
 
         "lt_head_only": False,
-        "hyper_hidden_dim": 32,
+        "hyper_hidden_dim": 15,
     }
 
 
@@ -133,13 +135,13 @@ def make_lt_structured() -> Dict[str, Any]:
         "model_name": "LT",
         "structured": True,
 
-        "enc_dim": 18,
-        "state_dim": 16,
-        "pred_hidden": 18,
-        "z_dim": 32,
+        "enc_dim": 9,
+        "state_dim": 64,
+        "pred_hidden": 9,
+        "z_dim": 8,
 
         "lt_head_only": False,
-        "hyper_hidden_dim": 20,
+        "hyper_hidden_dim": 14,
 
         "kl_mc": 10,
     }

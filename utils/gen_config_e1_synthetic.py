@@ -28,12 +28,12 @@ def make_common() -> Dict[str, Any]:
             "y_dim": 1,
         },
         "train": {
-            "T": 20,             # 12000 samples
-            "epochs": 3,
-            "window": 10,      # 256
-            "stride": 3,       # 32
+            "T": 12000,             # 12000 samples
+            "epochs": 1,
+            "window": 256,      # 256
+            "stride": 32,       # 32
             "seed": 0,
-            "lr": 2e-3,
+            "lr": 3e-4,
             "grad_clip": 1.0,
 
             # Beta scheduler
@@ -57,7 +57,7 @@ def make_common() -> Dict[str, Any]:
             "print_every": 10,
         },
         "eval": {
-            "T_eval": 10,         # 1000 samples
+            "T_eval": 12000,         # 12000 samples
             "seed_eval": 1234,
             "K_eval": 100,
         },

@@ -352,31 +352,6 @@ class Trainer:
         y_seq = torch.stack(ys, dim=0)
         return x_seq, y_seq
 
-
-    # def materialize_stream(self, cfg, *, T: int | None = None, seed: int | None = None):
-    #     """
-    #     Materialize one stream:
-    #     x_seq: (T, N_t, D_x)
-    #     y_seq: (T, N_t, D_y)
-    #     """
-    #     T = int(T if T is not None else self._cfg_get(cfg, "T"))
-    #     seed = int(seed if seed is not None else self._cfg_get(cfg, "seed", 0))
-    #     N_t = int(self._cfg_get(cfg, "N_t", 1))
-
-    #     ds = SyntheticE1(T=T, seed=seed, N_t=N_t)
-    #     loader = DataLoader(ds, batch_size=1, num_workers=0)
-
-    #     xs, ys = [], []
-    #     for x, y, _t in loader:
-    #         x = _ensure_BND(x)  # (1,N_t,Dx)
-    #         y = _ensure_BND(y)  # (1,N_t,Dy)
-    #         xs.append(x.squeeze(0))
-    #         ys.append(y.squeeze(0))
-
-    #     x_seq = torch.stack(xs, dim=0)
-    #     y_seq = torch.stack(ys, dim=0)
-    #     return x_seq, y_seq
-
     # -------------------- Eval helpers (mirrors scripts) --------------------
 
     @torch.no_grad()
@@ -1167,19 +1142,13 @@ class Trainer:
             save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
             model_path = save_folder.joinpath("model.pt")
-            # Save meta-data
-            meta = {
-            "experiment": getattr(cfg, "experiment", ""),
-            "seed": int(getattr(cfg, "seed", 0)),
-            "model_name": model_name,
-            "model_key": model_key,
-            "K_train": int(getattr(cfg, "K_train", 1)),
-            "K_eval": int(getattr(cfg, "K_eval", getattr(cfg, "K", 1))),
-            "T": int(getattr(cfg, "T", 0)),
-            "T_eval": int(getattr(cfg, "T_eval", getattr(cfg, "T", 0))),
-            "N_t": int(getattr(cfg, "N_t", 1)),
-            }
-            (save_folder / "run_meta.json").write_text(json.dumps(meta, indent=2))
+            # Save the full resolved cfg (merged common + model config)
+            cfg_dict = vars(cfg).copy()
+            # make sure JSON can serialize everything
+            for k, v in list(cfg_dict.items()):
+                if isinstance(v, Path):
+                    cfg_dict[k] = str(v)
+            (save_folder / "run_cfg.json").write_text(json.dumps(cfg_dict, indent=2, sort_keys=True))
             # Save loss curve for diagnostic
             save_update_loss_curve(Path(save_folder), trace, fname_stem="loss_curve_updates",
                                 title=f"{model_key} per-update diagnostics")
@@ -1579,21 +1548,13 @@ class Trainer:
             save_folder = Path(save_folder)
             save_folder.mkdir(parents=True, exist_ok=True)
             model_path = save_folder / "model.pt"
-            # Save meta-data .json
-            meta = {
-            "experiment": getattr(cfg, "experiment", ""),
-            "seed": int(getattr(cfg, "seed", 0)),
-            "model_name": model_name,
-            "model_key": model_key,
-            "training_style": train_style,   # exact/chunk/stride
-            "structured": bool(structured),
-            "K_train": int(getattr(cfg, "K_train", 1)),
-            "K_eval": int(getattr(cfg, "K_eval", getattr(cfg, "K", 1))),
-            "T": int(getattr(cfg, "T", 0)),
-            "T_eval": int(getattr(cfg, "T_eval", getattr(cfg, "T", 0))),
-            "N_t": int(getattr(cfg, "N_t", 1)),
-            }
-            (save_folder / "run_meta.json").write_text(json.dumps(meta, indent=2))
+            # Save the full resolved cfg (merged common + model config)
+            cfg_dict = vars(cfg).copy()
+            # make sure JSON can serialize everything
+            for k, v in list(cfg_dict.items()):
+                if isinstance(v, Path):
+                    cfg_dict[k] = str(v)
+            (save_folder / "run_cfg.json").write_text(json.dumps(cfg_dict, indent=2, sort_keys=True))
             # Save loss curve data for diagnostic
             save_update_loss_curve(
                 Path(save_folder),

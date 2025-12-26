@@ -1,11 +1,11 @@
 {
   "model_name": "LT",
   "structured": true,
-  "enc_dim": 18,
-  "state_dim": 16,
-  "pred_hidden": 18,
-  "z_dim": 32,
+  "enc_dim": 9,
+  "state_dim": 64,
+  "pred_hidden": 9,
+  "z_dim": 8,
   "lt_head_only": false,
-  "hyper_hidden_dim": 20,
+  "hyper_hidden_dim": 14,
   "kl_mc": 10
 }

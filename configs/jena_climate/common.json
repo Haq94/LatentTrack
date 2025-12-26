@@ -8,17 +8,18 @@
   },
   "train": {
     "split_frac": 0.7,
-    "horizon": 1,
-    "T": 20,
-    "epochs": 1,
-    "window": 10,
-    "stride": 3,
+    "horizon": 6,
+    "downsample": 6,
+    "T": Infinity,
+    "epochs": 5,
+    "window": 256,
+    "stride": 32,
     "seed": 0,
-    "lr": 0.002,
+    "lr": 0.0001,
     "grad_clip": 1.0,
     "beta_scheduler": "linear",
     "beta_max": 1.0,
-    "beta_warmup_update": 200,
+    "beta_warmup_update": 512,
     "weighting": "fixed_recency",
     "recency_lambda": 0.9,
     "surprise_alpha": 0.8,
@@ -28,8 +29,9 @@
     "print_every": 10
   },
   "eval": {
-    "horizon": 1,
-    "T_eval": 10,
+    "horizon": 6,
+    "downsample": 6,
+    "T_eval": Infinity,
     "seed_eval": 1234,
     "K_eval": 100
   }
