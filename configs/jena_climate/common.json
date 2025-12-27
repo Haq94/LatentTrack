@@ -4,7 +4,8 @@
     "name": "JenaClimate",
     "N_t": 1,
     "x_dim": 13,
-    "y_dim": 1
+    "y_dim": 1,
+    "double": false
   },
   "train": {
     "split_frac": 0.7,

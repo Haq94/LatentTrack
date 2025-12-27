@@ -8,7 +8,7 @@ We implement one-step ELBO with:
     dec:     p(y_t | z_t, h_{t-1}, x_t)
     rec:     h_t = GRU(phi_x(x_t) + phi_z(z_t), h_{t-1})
 """
-from typing import Tuple, Dict
+from typing import Tuple, Dict, Optional
 import math
 import torch
 import torch.nn as nn
@@ -54,9 +54,10 @@ class VRNN(nn.Module):
         # decoder p(y_t | x_t, z_t, h_t)
         self.dec = nn.Sequential(nn.Linear(h_dim + z_dim + x_dim, hidden_dim), nn.ReLU(), nn.Linear(hidden_dim, 2 * y_dim))
 
-    def init_state(self, batch_size: int, device=None):
+    def init_state(self, batch_size: int, device=None, double: bool = True):
+        dtype = torch.float64 if double else torch.float32
         device = device or next(self.parameters()).device
-        return torch.zeros(batch_size, self.h_dim, device=device, dtype=torch.float64)
+        return torch.zeros(batch_size, self.h_dim, device=device, dtype=dtype)
 
     def elbo_step(
         self,
@@ -175,10 +176,11 @@ class VRNN(nn.Module):
         return torch.stack(mu_y_arr, dim=0), torch.stack(logvar_y_arr, dim=0)
 
     @torch.no_grad()
-    def update_state(self, h_prev: torch.Tensor, x_t: torch.Tensor, y_t: torch.Tensor, K: int = 1) -> torch.Tensor:
+    def update_state(self, h_prev: torch.Tensor, x_t: torch.Tensor, y_t: torch.Tensor, K: int = 1, double: Optional[bool] = True) -> torch.Tensor:
         """
         Filtering update (posterior -> update h). Uses pooled (x_bar,y_bar).
         """
+        dtype = torch.float64 if double else torch.float32
         x_bnd = _ensure_BND(x_t)
         y_bnd = _ensure_BND(y_t)
         x_bar = _pool_mean_BD(x_bnd)
@@ -188,7 +190,7 @@ class VRNN(nn.Module):
         mu_q, logvar_q = torch.chunk(enc_stats, 2, dim=-1)
         std_q = torch.exp(0.5 * logvar_q)
 
-        h_acc = torch.zeros_like(h_prev)
+        h_acc = torch.zeros_like(h_prev, dtype=dtype)
 
         for _ in range(int(K)):
             z_t = mu_q + std_q * torch.randn_like(std_q)

@@ -15,7 +15,7 @@ RSSM-like:
 Training: one-step loss (NLL + beta * KL) with MC over q(z_t).
 """
 
-from typing import Dict
+from typing import Dict, Optional
 import math
 
 import torch
@@ -107,9 +107,10 @@ class DSSM(nn.Module):
             nn.Linear(self.hidden_dim, 2 * self.y_dim),
         )
 
-    def init_state(self, batch_size: int, device=None) -> torch.Tensor:
+    def init_state(self, batch_size: int, device=None, double: bool = True) -> torch.Tensor:
+        dtype = torch.float64 if double else torch.float32
         device = device or next(self.parameters()).device
-        return torch.zeros(batch_size, self.h_dim, device=device, dtype=torch.float64)
+        return torch.zeros(batch_size, self.h_dim, device=device, dtype=dtype)
 
     def elbo_step(
         self,
@@ -230,10 +231,10 @@ class DSSM(nn.Module):
         return torch.stack(mu_y_arr, dim=0), torch.stack(logvar_y_arr, dim=0)
 
     @torch.no_grad()
-    def update_state(self, h_prev: torch.Tensor, x_t: torch.Tensor, y_t: torch.Tensor, K: int = 1) -> torch.Tensor:
+    def update_state(self, h_prev: torch.Tensor, x_t: torch.Tensor, y_t: torch.Tensor, K: Optional[int] = 1, double: Optional[bool] = True) -> torch.Tensor:
         """
         Deterministic filtering update for h using pooled embeddings r_t = mean_i phi_e([x_{t,i},y_{t,i}]).
-        (K is ignored; kept only for interface symmetry.)
+        (K, double is ignored; kept only for interface symmetry.)
         """
         x_bnd = _ensure_BND(x_t)
         y_bnd = _ensure_BND(y_t)

@@ -26,6 +26,7 @@ def make_common() -> Dict[str, Any]:
             "N_t": 1,
             "x_dim": 13,
             "y_dim": 1,
+            "double": False,
         },
         "train": {
             "split_frac": 0.7,

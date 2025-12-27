@@ -167,15 +167,16 @@ class LatentTrack(nn.Module):
 
         self.hyper = HyperNet(self.z_dim, self.out_params, hidden_dim=hyper_hidden_dim)
 
-    def init_state(self, batch_size: int, device: torch.device | str) -> torch.Tensor:
+    def init_state(self, batch_size: int, device: torch.device | str, double: bool = True) -> torch.Tensor:
         """
         Initialize the recurrent state h_0.
         Returns:
             s0: (1, B, h_dim)
         """
+        dtype = torch.float64 if double else torch.float32
         if self.summ is None:
             raise RuntimeError("LatentTrack.init_state requires self.summ to be set.")
-        return self.summ.init_state(batch_size=batch_size, device=device)
+        return self.summ.init_state(batch_size=batch_size, device=device, dtype=dtype)
 
 
     # ---- distributions ----
@@ -414,7 +415,7 @@ class LatentTrack(nn.Module):
         return mu, logvar
 
     @torch.no_grad()
-    def update_state(self, h_prev, x_t: torch.Tensor, y_t: torch.Tensor, K: int = 1) -> torch.Tensor:
+    def update_state(self, h_prev, x_t: torch.Tensor, y_t: torch.Tensor, K: Optional[int] = 1, double: Optional[bool] = True) -> torch.Tensor:
         """
         Update recurrent state using (x_t, y_t).
         Supports:
@@ -422,7 +423,7 @@ class LatentTrack(nn.Module):
         y_t: (B, Dy)   or (B, N, Dy)
         Returns:
         h_curr: (1, B, H)
-        (K is ignored; kept only for interface symmetry.)
+        (K, double is ignored; kept only for interface symmetry.)
         """
         if self.enc is None or self.summ is None:
             raise RuntimeError("LatentTrack.update_state requires self.enc and self.summ to be set.")

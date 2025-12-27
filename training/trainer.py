@@ -72,7 +72,6 @@ class Trainer:
         auto_gen: bool = True,
         save_dir: Optional[str] = None,
         data_set: Optional[str] = None,
-        double: Optional[bool] = True,
     ):
         # -----------------------------------------------------------
         # 0) pick default config dir, save path, and experiment name
@@ -80,7 +79,6 @@ class Trainer:
         self.config_path = Path(config_path) if config_path is not None else Path("configs") / "e1_synthetic"
         self.save_dir = save_dir
         self.exp_name = data_set
-        self.double = double
 
         # --------------------------------------------
         # 1) auto-generate configs if needed
@@ -188,6 +186,7 @@ class Trainer:
         common_flat["N_t"] = int(data_dict["N_t"])
         common_flat["x_dim"] = int(data_dict["x_dim"])
         common_flat["y_dim"] = int(data_dict["y_dim"])
+        common_flat["double"] = bool(data_dict["double"])
 
         # train / eval are copied as-is (strict)
         common_flat.update(train_dict)
@@ -276,7 +275,7 @@ class Trainer:
             T = int(T if T is not None else self._cfg_get(cfg, "T"))
             seed = int(seed if seed is not None else self._cfg_get(cfg, "seed", 0))
             N_t = int(self._cfg_get(cfg, "N_t", 1))
-            return SyntheticE1(T=T, seed=seed, N_t=N_t, double=self.double)
+            return SyntheticE1(T=T, seed=seed, N_t=N_t, double=cfg.double)
 
         if ds_name in ("jena_climate", "jena"):
             root = str(self._cfg_get(cfg, "jena_root", self._cfg_get(cfg, "root", "data/jena_climate")))
@@ -301,7 +300,7 @@ class Trainer:
                 N_t=N_t,
                 downsample=downsample,
                 standardize=standardize,
-                double=self.double,
+                double=cfg.double,
             )
 
         raise ValueError(f"Unknown dataset '{ds_name}'. Expected synthetic_e1 or jena_climate.")
@@ -320,10 +319,10 @@ class Trainer:
 
         # Synthetic uses T/seed directly; Jena uses split + optional truncation T
         if ds_name in ("synthetic_e1", "synthetic", "e1"):
-            T = int(T if T is not None else self._cfg_get(cfg, "T"))
+            T = T if T is not None else self._cfg_get(cfg, "T")
         else:
             # For Jena, "T" means "number of yielded sets to take"
-            T = int(T if T is not None else self._cfg_get(cfg, "T"))
+            T = T if T is not None else self._cfg_get(cfg, "T")
 
         seed = int(seed if seed is not None else self._cfg_get(cfg, "seed", 0))
 
@@ -640,6 +639,7 @@ class Trainer:
         N_t = cfg.N_t
         K_eval = cfg.K_eval
         print_every = cfg.print_every
+        double = cfg.double
 
         model.eval()
         # Jena: we only support train/eval. Treat anything non-train as eval.
@@ -655,7 +655,7 @@ class Trainer:
             num_data = T_eval
 
         # --- init filter state ---
-        h = model.init_state(batch_size=1, device=device)
+        h = model.init_state(batch_size=1, device=device, double=double)
 
         # --- storage per time step (CPU tensors; convert once at end) ---
         ts: List[int] = []
@@ -794,7 +794,7 @@ class Trainer:
             # -----------------------------
             # 3) FILTER UPDATE (posterior)
             # -----------------------------
-            h = model.update_state(h_prev=h, x_t=x, y_t=y, K=K_eval)
+            h = model.update_state(h_prev=h, x_t=x, y_t=y, K=K_eval, double=double)
 
         n_steps = max(1, n_steps)
 
@@ -906,7 +906,7 @@ class Trainer:
         if model_name not in ("MC-DO", "DeepEns", "BBB"):
             raise ValueError(f"train_static_baseline only supports MC-DO/DeepEns/BBB, got model_name={model_name}")
 
-        double = self.double
+        double = cfg.double
         device = "cuda" if torch.cuda.is_available() else "cpu"
         seed = int(cfg.seed)
         _seed_all(seed)
@@ -1180,7 +1180,7 @@ class Trainer:
         if cfg is None:
             raise KeyError(f"run_cfgs has no entry for model_key='{model_key}'")
 
-        double = self.double
+        double = cfg.double
         device = "cuda" if torch.cuda.is_available() else "cpu"
         seed = int(getattr(cfg, "seed", 0))
         _seed_all(seed)
@@ -1260,9 +1260,10 @@ class Trainer:
 
         # ===================== helpers ======================
 
-        def _weights_from_nlls(nlls_list: List[float]) -> torch.Tensor:
+        def _weights_from_nlls(nlls_list: List[float], double: Optional[bool] = True) -> torch.Tensor:
             # returns normalized weights on device, shape [L]
-            nlls_t = torch.as_tensor(nlls_list, device=device, dtype=torch.float64)
+            dtype = torch.float64 if double else torch.float32
+            nlls_t = torch.as_tensor(nlls_list, device=device, dtype=dtype)
             w = weighter.compute_weights(nlls_t.detach())
             w = w / torch.clamp(w.sum(), min=1e-8)
             return w
@@ -1298,11 +1299,11 @@ class Trainer:
 
                     # 1) recompute prefix state up to `start` with *current* params (no grad)
                     with torch.no_grad():
-                        h_prefix = model.init_state(batch_size=1, device=device)
+                        h_prefix = model.init_state(batch_size=1, device=device, double=double)
                         for u in range(start):
                             x_u = _ensure_BND(x_seq[u : u + 1])
                             y_u = _ensure_BND(y_seq[u : u + 1])
-                            h_prefix = model.update_state(h_prefix, x_u, y_u, K=1)
+                            h_prefix = model.update_state(h_prefix, x_u, y_u, K=1, double=double)
 
                     # 2) replay window with grad
                     h_prev = h_prefix
@@ -1327,7 +1328,7 @@ class Trainer:
                         n += 1
                         h_prev = h_curr
 
-                    w = _weights_from_nlls(nlls_u)                  # [L]
+                    w = _weights_from_nlls(nlls_u, double=double)                  # [L]
                     loss = (w * torch.stack(losses_u, dim=0)).sum() # scalar
 
                     if (update_step % print_every == 0) or (end == T):
@@ -1355,7 +1356,7 @@ class Trainer:
             # -------------------------------------------------
             elif train_style == "chunk":
                 t0 = 0
-                h = model.init_state(batch_size=1, device=device)
+                h = model.init_state(batch_size=1, device=device, double=double)
 
                 losses_acc: List[torch.Tensor] = []
                 nlls_acc: List[float] = []
@@ -1383,7 +1384,7 @@ class Trainer:
                     do_window_end = (in_window == W) or (t == T - 1)
 
                     if do_stride_update or do_window_end:
-                        w = _weights_from_nlls(nlls_acc)  # [L]
+                        w = _weights_from_nlls(nlls_acc, double=double)  # [L]
                         loss = (w * torch.stack(losses_acc, dim=0)).sum()
 
                         if (update_step % print_every == 0) or do_window_end:
@@ -1422,7 +1423,7 @@ class Trainer:
             else:  # style == "approx"
                 t0 = 0
                 # detached streaming state (used for micro-steps + to seed replay start)
-                h_det = model.init_state(batch_size=1, device=device).detach()
+                h_det = model.init_state(batch_size=1, device=device, double=double).detach()
                 h0_det = h_det.detach()
 
                 buf_x: List[torch.Tensor] = []
@@ -1476,7 +1477,7 @@ class Trainer:
 
                     # ---- advance detached filter state (no grad) under *current* params ----
                     with torch.no_grad():
-                        h_det = model.update_state(h_det, x_t, y_t, K=1)
+                        h_det = model.update_state(h_det, x_t, y_t, K=1, double=double)
 
                     # for replay weights (optional: store running stats from the micro forward if you want;
                     # but replay recomputes anyway. we keep these only for diagnostics.)
@@ -1502,7 +1503,7 @@ class Trainer:
                             logs["loss"] += float(loss_u.item())
                             n += 1
 
-                        w = _weights_from_nlls(nlls_u)
+                        w = _weights_from_nlls(nlls_u, double=double)
                         loss = (w * torch.stack(losses_u, dim=0)).sum()
 
                         print(

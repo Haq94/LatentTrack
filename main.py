@@ -73,10 +73,12 @@ def run():
     p.add_argument("--exp", choices=["synthetic_e1", "jena_climate", "all"], default="all")
     args = p.parse_args()
 
-    if args.exp in ("e1_synthetic", "all"):
-        synthetic_e1_exp()
     if args.exp in ("jena_climate", "all"):
         jena_climate_exp()
+    if args.exp in ("e1_synthetic", "all"):
+        synthetic_e1_exp()
+    # if args.exp in ("jena_climate", "all"):
+    #     jena_climate_exp()
 
     print('Experiment complete')
 

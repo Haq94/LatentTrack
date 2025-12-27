@@ -4,10 +4,11 @@
     "name": "SyntheticE1",
     "N_t": 8,
     "x_dim": 1,
-    "y_dim": 1
+    "y_dim": 1,
+    "double": false
   },
   "train": {
-    "T": 12000,
+    "T": 30,
     "epochs": 1,
     "window": 256,
     "stride": 32,
@@ -16,7 +17,7 @@
     "grad_clip": 1.0,
     "beta_scheduler": "linear",
     "beta_max": 1.0,
-    "beta_warmup_update": 200,
+    "beta_warmup_update": 300,
     "weighting": "fixed_recency",
     "recency_lambda": 0.9,
     "surprise_alpha": 0.8,
@@ -26,7 +27,7 @@
     "print_every": 10
   },
   "eval": {
-    "T_eval": 12000,
+    "T_eval": 20,
     "seed_eval": 1234,
     "K_eval": 100
   }
