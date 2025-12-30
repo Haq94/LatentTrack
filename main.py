@@ -5,7 +5,7 @@ import argparse
 from typing import Optional
 
 from training.trainer import Trainer
-from utils.gen_config_e1_synthetic import create_synthetic_e1_config_json
+from utils.gen_config_synthetic_e1 import create_synthetic_e1_config_json
 from utils.gen_config_jena_climate import create_jena_climate_config_json
 
 # ----------------------------- Synthetic E1 Experiments -----------------------------

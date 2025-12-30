@@ -32,18 +32,23 @@ def make_common() -> Dict[str, Any]:
             "split_frac": 0.7,
             "horizon": 6,
             "downsample": 6,
-            "T": np.inf,             # Maximum number of samples used for training (only used for smoke test)
-            "epochs": 5,
-            "window": 256,      # 256
-            "stride": 32,       # 32
-            "seed": 0,
+            "T": 500,             # Maximum number of samples used for training (only used for smoke test)
+            "epochs": 1,        # 5
+            "window_static": 256,      # 256
+            "stride_static": 32,       # 32
+            "window_state": 256,
+            "stride_state": np.nan, # Only applicable for "exact" or "approx", put nan as a placeholder for "chunk"
+            "seeds": [0],
             "lr": 1e-4,
             "grad_clip": 1.0,
 
             # Beta scheduler
             "beta_scheduler": "linear",
             "beta_max": 1.0,
-            "beta_warmup_update": 512,
+            "beta_warmup_update_static": 512,
+            "beta_warmup_update_state": 150,
+            "beta_sigmoid_k": 10,
+            "beta_min": 0.0,
 
             # If you’re using window weighting across baselines/LT
             "weighting": "fixed_recency",  # ["uniform", "fixed_recency", "surprise"]
@@ -52,18 +57,22 @@ def make_common() -> Dict[str, Any]:
             "ema_alpha": 0.75,
 
             # MC controls (optional)
-            "K_train": 10,
+            "K_train": 1,
 
             # Train type ["exact", "chunk", "approx"]
             "train_style": "chunk",
 
             # Print every
-            "print_every": 10,
+            "print_every": 50,
+
+            # Turn timer on
+            "enable_timing": True,
         },
         "eval": {
             "horizon": 6,
             "downsample": 6,
-            "T_eval": np.inf,         # Maximum number of samples used for eval (only used for smoke test)
+            "T_eval": 200,         # Maximum number of samples used for eval (only used for smoke test)
+            "batch_size_eval": 200,
             "seed_eval": 1234,
             "K_eval": 100,
         },
@@ -144,7 +153,7 @@ def make_lt_structured() -> Dict[str, Any]:
         "lt_head_only": False,
         "hyper_hidden_dim": 14,
 
-        "kl_mc": 10,
+        "kl_mc": 1,
     }
 
 def create_jena_climate_config_json(out_dir: str = "configs/e1_synthetic") -> Path:

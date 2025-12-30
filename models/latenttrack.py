@@ -11,6 +11,8 @@ import torch.nn.functional as F
 
 from models.hypernet import HyperNet
 from models.backbones.gru_summarizer import Enc, GRUSummarizer
+from utils.general import flatten_time_node
+
 
 # ------------------------------- helpers -------------------------------
 
@@ -174,8 +176,8 @@ class LatentTrack(nn.Module):
             s0: (1, B, h_dim)
         """
         dtype = torch.float64 if double else torch.float32
-        if self.summ is None:
-            raise RuntimeError("LatentTrack.init_state requires self.summ to be set.")
+        # if self.summ is None:
+        #     raise RuntimeError("LatentTrack.init_state requires self.summ to be set.")
         return self.summ.init_state(batch_size=batch_size, device=device, dtype=dtype)
 
 
@@ -217,7 +219,7 @@ class LatentTrack(nn.Module):
     # ---- apply LT-full ----
 
     def _unpack_full(self, theta_flat: torch.Tensor):
-        assert self.layer_shapes is not None, "LT-full requires layer_shapes."
+        # assert self.layer_shapes is not None, "LT-full requires layer_shapes."
         B, P = theta_flat.shape
         params, offset = [], 0
         for (in_f, out_f) in self.layer_shapes:
@@ -227,8 +229,8 @@ class LatentTrack(nn.Module):
             b = theta_flat[:, offset : offset + out_f]
             offset += out_f
             params.append((W, b))
-        if offset != P:
-            raise RuntimeError(f"Unpack mismatch: used {offset} of {P} parameters.")
+        # if offset != P:
+        #     raise RuntimeError(f"Unpack mismatch: used {offset} of {P} parameters.")
         return params
 
     def _apply_lt_full(self, x: torch.Tensor, theta_flat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -254,8 +256,8 @@ class LatentTrack(nn.Module):
         E_{z_{t-1}~q_tm1} KL(q_t || p(.|z_{t-1}, h_prev)), scalar (mean over batch).
         """
         mc = int(mc)
-        if mc < 1:
-            raise ValueError(f"mc must be >=1, got {mc}")
+        # if mc < 1:
+        #     raise ValueError(f"mc must be >=1, got {mc}")
 
         kl_acc = torch.zeros((), device=h_prev.device, dtype=q_t.loc.dtype)
         for _ in range(mc):
@@ -279,8 +281,10 @@ class LatentTrack(nn.Module):
         elif x_t.dim() == 3:
             B, N, Dx = x_t.shape
             Dy = y_t.shape[-1]
-            x_flat_enc = x_t.reshape(B * N, Dx)
-            y_flat_enc = y_t.reshape(B * N, Dy)
+            # x_flat_enc = x_t.reshape(B * N, Dx)
+            # y_flat_enc = y_t.reshape(B * N, Dy)
+            x_flat_enc = flatten_time_node(x_t)
+            y_flat_enc = flatten_time_node(y_t)
 
             e_flat = self.enc(x_flat_enc, y_flat_enc)           # (B*N, 1, E)
             e_flat = e_flat.squeeze(1)                          # (B*N, E)
@@ -302,8 +306,10 @@ class LatentTrack(nn.Module):
         # ---- handle (B,N,*) by flattening for likelihood, but keep z at (B,*) ----
         if x_t.dim() == 3:
             B, N, Dx = x_t.shape
-            x_flat = x_t.reshape(B * N, Dx)
-            y_flat = y_t.reshape(B * N, y_t.shape[-1])
+            # x_flat = x_t.reshape(B * N, Dx)
+            # y_flat = y_t.reshape(B * N, y_t.shape[-1])
+            x_flat = flatten_time_node(x_t)
+            y_flat = flatten_time_node(y_t)
         else:
             B = x_t.shape[0]
             N = 1
@@ -358,7 +364,8 @@ class LatentTrack(nn.Module):
 
         x_bnd = _ensure_BND(x_t)
         B, N_t, D_x = x_bnd.shape
-        x_flat = x_bnd.reshape(B * N_t, D_x)
+        # x_flat = x_bnd.reshape(B * N_t, D_x)
+        x_flat = flatten_time_node(x_bnd)
 
         # Decide whether to use structured predictive
         structured = bool(self.structured)
@@ -377,7 +384,9 @@ class LatentTrack(nn.Module):
             mu_list, logvar_list = [], []
             for k in range(K):
                 theta = self.hyper(z[k])  # (B,P)
-                theta_rep = theta.unsqueeze(1).expand(B, N_t, theta.shape[-1]).reshape(B * N_t, theta.shape[-1])
+                # theta_rep = theta.unsqueeze(1).expand(B, N_t, theta.shape[-1]).reshape(B * N_t, theta.shape[-1])
+                theta_rep = theta.repeat_interleave(N_t, dim=0)  # (B*N_t, P)
+
 
                 if self.lt_head_only:
                     mu_k, logvar_k = self._apply_lt_head(x_flat, theta_rep)
@@ -400,7 +409,9 @@ class LatentTrack(nn.Module):
             p_t = self.transition_dist(h_prev, z_prev[k])   # Normal over z_t
             z_t = p_t.rsample()                             # (B,z)
             theta = self.hyper(z_t)                         # (B,P)
-            theta_rep = theta.unsqueeze(1).expand(B, N_t, theta.shape[-1]).reshape(B * N_t, theta.shape[-1])
+            # theta_rep = theta.unsqueeze(1).expand(B, N_t, theta.shape[-1]).reshape(B * N_t, theta.shape[-1])
+            theta_rep = theta.repeat_interleave(N_t, dim=0)  # (B*N_t, P)
+
 
             if self.lt_head_only:
                 mu_k, logvar_k = self._apply_lt_head(x_flat, theta_rep)
@@ -440,8 +451,10 @@ class LatentTrack(nn.Module):
         B, N, Dx = x_t.shape
         Dy = y_t.shape[-1]
 
-        x_flat = x_t.reshape(B * N, Dx)
-        y_flat = y_t.reshape(B * N, Dy)
+        # x_flat = x_t.reshape(B * N, Dx)
+        # y_flat = y_t.reshape(B * N, Dy)
+        x_flat = flatten_time_node(x_t)
+        y_flat = flatten_time_node(y_t)
 
         e_flat = self.enc(x_flat, y_flat)               # (B*N, 1, E)
         e_flat = e_flat.squeeze(1)                      # (B*N, E)

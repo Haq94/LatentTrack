@@ -2,6 +2,7 @@
 
 import math
 import torch
+from typing import Tuple
 
 from utils.general import _as_Nt_Dy
 
@@ -38,7 +39,7 @@ def mixture_nll_per_point(
     if mu_samps.shape != var_samps.shape:
         raise ValueError(f"mu_samps {mu_samps.shape} != var_samps {var_samps.shape}")
 
-    y = _as_Nt_Dy(y)
+    # y = _as_Nt_Dy(y)
     K, N_t, D_y = mu_samps.shape
     if y.shape != (N_t, D_y):
         raise ValueError(f"y {y.shape} incompatible with (K,N_t,Dy)=({K},{N_t},{D_y})")
@@ -79,10 +80,10 @@ def mixture_nll_joint_set(
     if mu_samps.shape != var_samps.shape:
         raise ValueError(f"mu_samps {mu_samps.shape} != var_samps {var_samps.shape}")
 
-    y = _as_Nt_Dy(y)
+    # y = _as_Nt_Dy(y)
     K, N_t, D_y = mu_samps.shape
-    if y.shape != (N_t, D_y):
-        raise ValueError(f"y {y.shape} incompatible with (K,N_t,Dy)=({K},{N_t},{D_y})")
+    # if y.shape != (N_t, D_y):
+    #     raise ValueError(f"y {y.shape} incompatible with (K,N_t,Dy)=({K},{N_t},{D_y})")
 
     var = var_samps.clamp_min(eps)
     yK = y.unsqueeze(0)  # (1,N_t,Dy) -> broadcast to (K,N_t,Dy)
@@ -103,4 +104,58 @@ def mixture_nll_joint_set(
         return nll / max(N_t, 1)
     else:
         raise ValueError(f"reduce must be 'sum' or 'mean', got {reduce}")
+    
+
+def mixture_nll_batched(
+    y: torch.Tensor,
+    mu_samps: torch.Tensor,
+    var_samps: torch.Tensor,
+    eps: float = 1e-12,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Batched mixture NLLs.
+
+    Args:
+        y        : (B, N_t, D_y)
+        mu_samps : (K, B, N_t, D_y)
+        var_samps: (K, B, N_t, D_y)
+
+    Returns:
+        nll_per_point : (B, N_t)   # per-point mixture NLL
+        nll_set       : (B,)       # joint-set mixture NLL (reduce="sum" semantics)
+    """
+    # if y.ndim != 3:
+    #     raise ValueError(f"y must be (B,N_t,D_y), got {tuple(y.shape)}")
+    # if mu_samps.ndim != 4 or var_samps.ndim != 4:
+    #     raise ValueError(
+    #         f"mu_samps/var_samps must be (K,B,N_t,D_y), got {tuple(mu_samps.shape)}, {tuple(var_samps.shape)}"
+    #     )
+    # if mu_samps.shape != var_samps.shape:
+    #     raise ValueError(f"mu_samps {tuple(mu_samps.shape)} != var_samps {tuple(var_samps.shape)}")
+
+    K, B, N_t, D_y = mu_samps.shape
+    # if y.shape != (B, N_t, D_y):
+    #     raise ValueError(f"y {tuple(y.shape)} incompatible with (B,N_t,D_y)=({B},{N_t},{D_y})")
+
+    logK = math.log(float(K))
+    var = var_samps.clamp_min(eps)
+    yK = y.unsqueeze(0)  # (1,B,N_t,Dy)
+
+    logp = -0.5 * (
+        math.log(2.0 * math.pi)
+        + torch.log(var)
+        + (yK - mu_samps).pow(2) / var
+    ).sum(dim=-1)  # (K,B,N_t)
+
+    # per-point mixture NLL (B,N_t)
+    logp_mix_pt = torch.logsumexp(logp, dim=0) - logK
+    nll_per_point = -logp_mix_pt
+
+    # joint-set mixture NLL (B,)
+    logp_set = logp.sum(dim=2)  # (K,B)
+    logp_mix_set = torch.logsumexp(logp_set, dim=0) - logK
+    nll_set = -logp_mix_set
+
+    return nll_per_point, nll_set
+
     

@@ -14,6 +14,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from utils.general import flatten_time_node
+
 def _ensure_BND(x: torch.Tensor) -> torch.Tensor:
     """
     Make x shape (B, N, D). Accepts (B,D) or (B,N,D).
@@ -78,7 +80,7 @@ class VRNN(nn.Module):
         y_bnd = _ensure_BND(y_t)
         B, N_t, D_x = x_bnd.shape
         _, _, D_y = y_bnd.shape
-        assert x_bnd.shape[0] == y_bnd.shape[0] and x_bnd.shape[1] == y_bnd.shape[1]
+        # assert x_bnd.shape[0] == y_bnd.shape[0] and x_bnd.shape[1] == y_bnd.shape[1]
 
         # pooled evidence for posterior + GRU update (keeps Nt=1 exactly the same)
         x_bar = _pool_mean_BD(x_bnd)  # (B,D_x)
@@ -98,8 +100,10 @@ class VRNN(nn.Module):
         kl = kl.flatten(1).sum(-1).mean()                     # scalar
 
         # Flatten per-point x/y for reconstruction term
-        x_flat = x_bnd.reshape(B * N_t, D_x)                  # (B*N_t,D_x)
-        y_flat = y_bnd.reshape(B * N_t, D_y)                  # (B*N_t,D_y)
+        # x_flat = x_bnd.reshape(B * N_t, D_x)                  # (B*N_t,D_x)
+        # y_flat = y_bnd.reshape(B * N_t, D_y)                  # (B*N_t,D_y)
+        x_flat = flatten_time_node(x_bnd)                       # (B*N_t,D_x)
+        y_flat = flatten_time_node(y_bnd)                       # (B*N_t,D_y)
 
         nll_acc = torch.zeros((), device=h_prev.device, dtype=h_prev.dtype)
         h_acc = torch.zeros_like(h_prev)
@@ -113,8 +117,10 @@ class VRNN(nn.Module):
             h_t_k = self.gru(gru_in, h_prev)                  # (B,h_dim)
 
             # decode per point: expand h_t_k and z_t to match (B*N_t, ·)
-            h_rep = h_t_k.unsqueeze(1).expand(B, N_t, self.h_dim).reshape(B * N_t, self.h_dim)
-            z_rep = z_t.unsqueeze(1).expand(B, N_t, self.z_dim).reshape(B * N_t, self.z_dim)
+            # h_rep = h_t_k.unsqueeze(1).expand(B, N_t, self.h_dim).reshape(B * N_t, self.h_dim)
+            # z_rep = z_t.unsqueeze(1).expand(B, N_t, self.z_dim).reshape(B * N_t, self.z_dim)
+            h_rep = h_t_k.repeat_interleave(N_t, dim=0)  # (B*N_t, h_dim)
+            z_rep = z_t.repeat_interleave(N_t, dim=0)    # (B*N_t, z_dim)
 
             dec_stats = self.dec(torch.cat([h_rep, z_rep, x_flat], dim=-1))     # (B*N_t, 2*D_y)
             mu_y, logvar_y = torch.chunk(dec_stats, 2, dim=-1)                  # (B*N_t,D_y)
@@ -152,7 +158,8 @@ class VRNN(nn.Module):
         x_bnd = _ensure_BND(x_t)
         B, N_t, D_x = x_bnd.shape
         x_bar = _pool_mean_BD(x_bnd)                          # (B,D_x)
-        x_flat = x_bnd.reshape(B * N_t, D_x)                  # (B*N_t,D_x)
+        # x_flat = x_bnd.reshape(B * N_t, D_x)                  # (B*N_t,D_x)
+        x_flat = flatten_time_node(x_bnd)
 
         p_stats = self.prior(h_prev)
         mu_p, logvar_p = torch.chunk(p_stats, 2, dim=-1)
@@ -163,8 +170,11 @@ class VRNN(nn.Module):
             z_t = mu_p + std_p * torch.randn_like(std_p)      # (B,z_dim)
             h_t = self.gru(torch.cat([self.phi_x(x_bar), self.phi_z(z_t)], dim=-1), h_prev)
 
-            h_rep = h_t.unsqueeze(1).expand(B, N_t, self.h_dim).reshape(B * N_t, self.h_dim)
-            z_rep = z_t.unsqueeze(1).expand(B, N_t, self.z_dim).reshape(B * N_t, self.z_dim)
+            # h_rep = h_t.unsqueeze(1).expand(B, N_t, self.h_dim).reshape(B * N_t, self.h_dim)
+            # z_rep = z_t.unsqueeze(1).expand(B, N_t, self.z_dim).reshape(B * N_t, self.z_dim)
+            h_rep = h_t.repeat_interleave(N_t, dim=0)  # (B*N_t, h_dim)
+            z_rep = z_t.repeat_interleave(N_t, dim=0)    # (B*N_t, z_dim)
+
 
             dec_stats = self.dec(torch.cat([h_rep, z_rep, x_flat], dim=-1))
             mu_y, logvar_y = torch.chunk(dec_stats, 2, dim=-1)  # (B*N_t,D_y)

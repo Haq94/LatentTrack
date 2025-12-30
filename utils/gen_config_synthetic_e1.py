@@ -1,6 +1,7 @@
-# utils/gen_config_e1_synthetic.py
+# utils/gen_config_synthetic_e1.py
 from __future__ import annotations
 
+import numpy as np
 import argparse
 import json
 import time
@@ -29,18 +30,23 @@ def make_common() -> Dict[str, Any]:
             "double": False,
         },
         "train": {
-            "T": 30,             # 12000 samples
-            "epochs": 1,
-            "window": 256,      # 256
-            "stride": 32,       # 32
-            "seed": 0,
+            "T": 500,             # 12000 samples
+            "epochs": 1,      # 3
+            "window_static": 256,      # 256
+            "stride_static": 32,       # 32
+            "window_state": 32,
+            "stride_state": np.nan,    # Only applicable for "exact" or "approx", put nan as a placeholder for "chunk"
+            "seeds": [0],           # Note seeds must be seperated by atleast epochs for this data set since we get a ne realization every epoch 
             "lr": 3e-4,
             "grad_clip": 1.0,
 
             # Beta scheduler
             "beta_scheduler": "linear",
             "beta_max": 1.0,
-            "beta_warmup_update": 300,
+            "beta_warmup_update_static": 300,
+            "beta_warmup_update_state": 300,
+            "beta_sigmoid_k": 10,
+            "beta_min": 0.0,
 
             # If you’re using window weighting across baselines/LT
             "weighting": "fixed_recency",  # ["uniform", "fixed_recency", "surprise"]
@@ -49,16 +55,20 @@ def make_common() -> Dict[str, Any]:
             "ema_alpha": 0.75,
 
             # MC controls (optional)
-            "K_train": 10,
+            "K_train": 1,
 
             # Train type ["exact", "chunk", "approx"]
             "train_style": "chunk",
 
             # Print every
-            "print_every": 10,
+            "print_every": 50,
+
+            # Turn timer on
+            "enable_timing": True,
         },
         "eval": {
-            "T_eval": 20,         # 12000 samples
+            "T_eval": 200,         # 12000 samples
+            "batch_size_eval": 200,
             "seed_eval": 1234,
             "K_eval": 100,
         },
@@ -139,10 +149,10 @@ def make_lt_structured() -> Dict[str, Any]:
         "lt_head_only": False,
         "hyper_hidden_dim": 11,
 
-        "kl_mc": 10,
+        "kl_mc": 1,
     }
 
-def create_synthetic_e1_config_json(out_dir: str = "configs/e1_synthetic") -> Path:
+def create_synthetic_e1_config_json(out_dir: str = "configs/synthetic_e1") -> Path:
     """
     Python-callable config writer. NO argparse here.
     Returns the config directory Path.
@@ -164,7 +174,7 @@ def create_synthetic_e1_config_json(out_dir: str = "configs/e1_synthetic") -> Pa
 if __name__ == "__main__":
     """
     Script usage:
-        python utils/gen_config.py --out_dir configs/e1_synthetic
+        python utils/gen_config.py --out_dir configs/synthetic_e1
 
     What it does:
         1) Generates and writes:
@@ -187,7 +197,7 @@ if __name__ == "__main__":
     p.add_argument(
         "--out_dir",
         type=str,
-        default="configs/e1_synthetic",
+        default="configs/synthetic_e1",
         help="Directory to write common.json and per-model json files.",
     )
     args = p.parse_args()

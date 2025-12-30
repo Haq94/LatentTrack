@@ -1,3 +1,5 @@
 results/
 .vscode
 delete.ipynb
+reshape_smoke_test.py
+reshape_smoke_test2.py

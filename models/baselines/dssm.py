@@ -22,6 +22,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from utils.general import flatten_time_node
+
 
 # --------------------------- helpers ---------------------------
 
@@ -134,8 +136,10 @@ class DSSM(nn.Module):
         _, _, D_y = y_bnd.shape
 
         # flatten points for embedding / decode
-        x_flat = x_bnd.reshape(B * N_t, D_x)  # (B*N_t, D_x)
-        y_flat = y_bnd.reshape(B * N_t, D_y)  # (B*N_t, D_y)
+        # x_flat = x_bnd.reshape(B * N_t, D_x)  # (B*N_t, D_x)
+        # y_flat = y_bnd.reshape(B * N_t, D_y)  # (B*N_t, D_y)
+        x_flat = flatten_time_node(x_bnd)
+        y_flat = flatten_time_node(y_bnd)
 
         # per-point embeddings then mean pool: r_t = mean_i r_{t,i}
         r_flat = self.phi_e(torch.cat([x_flat, y_flat], dim=-1))              # (B*N_t, e_dim)
@@ -162,11 +166,13 @@ class DSSM(nn.Module):
         nll_acc = torch.zeros((), device=h_prev.device, dtype=h_prev.dtype)
 
         # Expand h_t once for decode
-        h_rep = h_t.unsqueeze(1).expand(B, N_t, self.h_dim).reshape(B * N_t, self.h_dim)
+        # h_rep = h_t.unsqueeze(1).expand(B, N_t, self.h_dim).reshape(B * N_t, self.h_dim)
+        h_rep = h_t.repeat_interleave(N_t, dim=0)  # (B*N_t, h_dim)
 
         for _ in range(int(K)):
             z_t = mu_q + std_q * torch.randn_like(std_q)  # (B,z_dim)
-            z_rep = z_t.unsqueeze(1).expand(B, N_t, self.z_dim).reshape(B * N_t, self.z_dim)
+            # z_rep = z_t.unsqueeze(1).expand(B, N_t, self.z_dim).reshape(B * N_t, self.z_dim)
+            z_rep = z_t.repeat_interleave(N_t, dim=0)  # (B*N_t, z_dim)
 
             dec_stats = self.dec(torch.cat([h_rep, z_rep, x_flat], dim=-1))   # (B*N_t, 2*D_y)
             mu_y, logvar_y = torch.chunk(dec_stats, 2, dim=-1)                # (B*N_t, D_y)
@@ -208,18 +214,21 @@ class DSSM(nn.Module):
         """
         x_bnd = _ensure_BND(x_t)
         B, N_t, D_x = x_bnd.shape
-        x_flat = x_bnd.reshape(B * N_t, D_x)
+        # x_flat = x_bnd.reshape(B * N_t, D_x)
+        x_flat = flatten_time_node(x_bnd)
 
         prior_stats = self.prior_net(h_prev)
         mu_p, logvar_p = torch.chunk(prior_stats, 2, dim=-1)
         std_p = torch.exp(0.5 * logvar_p)
 
-        h_rep = h_prev.unsqueeze(1).expand(B, N_t, self.h_dim).reshape(B * N_t, self.h_dim)
+        # h_rep = h_prev.unsqueeze(1).expand(B, N_t, self.h_dim).reshape(B * N_t, self.h_dim)
+        h_rep = h_prev.repeat_interleave(N_t, dim=0)  # (B*N_t, h_dim)
 
         mu_y_arr, logvar_y_arr = [], []
         for _ in range(int(K)):
             z_t = mu_p + std_p * torch.randn_like(std_p)  # (B,z_dim)
-            z_rep = z_t.unsqueeze(1).expand(B, N_t, self.z_dim).reshape(B * N_t, self.z_dim)
+            # z_rep = z_t.unsqueeze(1).expand(B, N_t, self.z_dim).reshape(B * N_t, self.z_dim)
+            z_rep = z_t.repeat_interleave(N_t, dim=0)     # (B*N_t, z_dim)
 
             dec_stats = self.dec(torch.cat([h_rep, z_rep, x_flat], dim=-1))
             mu_y, logvar_y = torch.chunk(dec_stats, 2, dim=-1)  # (B*N_t, D_y)
@@ -241,8 +250,10 @@ class DSSM(nn.Module):
         B, N_t, D_x = x_bnd.shape
         _, _, D_y = y_bnd.shape
 
-        x_flat = x_bnd.reshape(B * N_t, D_x)
-        y_flat = y_bnd.reshape(B * N_t, D_y)
+        # x_flat = x_bnd.reshape(B * N_t, D_x)
+        # y_flat = y_bnd.reshape(B * N_t, D_y)
+        x_flat = flatten_time_node(x_bnd)
+        y_flat = flatten_time_node(y_bnd)
 
         r_flat = self.phi_e(torch.cat([x_flat, y_flat], dim=-1))  # (B*N_t, e_dim)
         r_bne = r_flat.reshape(B, N_t, self.e_dim)

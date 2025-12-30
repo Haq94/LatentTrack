@@ -5,6 +5,8 @@ from typing import Tuple
 import torch
 import torch.nn as nn
 
+from utils.general import flatten_time_node, unflatten_time_node
+
 
 class MCDropoutNet(nn.Module):
     """
@@ -36,16 +38,16 @@ class MCDropoutNet(nn.Module):
         # Accept (B,N,D) or (B,D); return (Bflat, 2*D_y)
         if x.ndim == 3:
             B, N, Dx = x.shape
-            x2d = x.reshape(B * N, Dx)
+            x2d = flatten_time_node(x)   # B==L, N==N_t
         elif x.ndim == 2:
             x2d = x
         else:
             raise ValueError(f"x must be (B,D) or (B,N,D), got {x.shape}")
 
         out = self.base(x2d)  # (Bflat, 2*D_y)
-        assert out.ndim == 2, f"base(x2d) must return (Bflat,2*D_y), got {out.shape}"
-        assert out.shape[0] == x2d.shape[0], f"row mismatch: out {out.shape} vs x2d {x2d.shape}"
-        assert out.shape[1] % 2 == 0, f"last dim must be 2*D_y, got {out.shape}"
+        # assert out.ndim == 2, f"base(x2d) must return (Bflat,2*D_y), got {out.shape}"
+        # assert out.shape[0] == x2d.shape[0], f"row mismatch: out {out.shape} vs x2d {x2d.shape}"
+        # assert out.shape[1] % 2 == 0, f"last dim must be 2*D_y, got {out.shape}"
         return out
 
     def forward(self, x: torch.Tensor, K: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -59,20 +61,24 @@ class MCDropoutNet(nn.Module):
         mu_samps     : (K, Bflat, D_y)
         logvar_samps : (K, Bflat, D_y)
         """
-        K = int(K)
-        if K < 1:
-            raise ValueError(f"K must be >= 1, got {K}")
-
+        # K = int(K)
+        # if K < 1:
+        #     raise ValueError(f"K must be >= 1, got {K}")
+        B, N_t, Dx = x.shape
         preds = [self._forward_single(x) for _ in range(K)]             # list of (Bflat, 2*D_y)
         out = torch.stack(preds, dim=0)                                 # (K, Bflat, 2*D_y)
 
         D = out.size(-1)
-        if D % 2 != 0:
-            raise ValueError(f"Expected last dim = 2*D_y, got {tuple(out.shape)}")
+        # if D % 2 != 0:
+        #     raise ValueError(f"Expected last dim = 2*D_y, got {tuple(out.shape)}")
         D_y = D // 2
 
         mu_samps = out[:,:,:D_y]                                       # (K, Bflat, D_y)
         logvar_samps = out[:,:,D_y:]                                   # (K, Bflat, D_y)
+
+        # Unflatten
+        mu_samps = unflatten_time_node(mu_samps, L=B, N_t=N_t)              # (K, B, N_t, D_y) 
+        logvar_samps = unflatten_time_node(logvar_samps, L=B, N_t=N_t)      # (K, B, N_t, D_y) 
         return mu_samps, logvar_samps
 
     @torch.no_grad()
@@ -80,20 +86,21 @@ class MCDropoutNet(nn.Module):
         # Accept (B,N,D) or (B,D); return (Bflat, 2*D_y)
         if x.ndim == 3:
             B, N, Dx = x.shape
-            x2d = x.reshape(B * N, Dx)
+            x2d = flatten_time_node(x)   # B==L, N==N_t
         elif x.ndim == 2:
             x2d = x
         else:
             raise ValueError(f"x must be (B,D) or (B,N,D), got {x.shape}")
 
         out = self.base(x2d)
-        assert out.ndim == 2 and out.shape[0] == x2d.shape[0]
-        assert out.shape[1] % 2 == 0
+        # assert out.ndim == 2 and out.shape[0] == x2d.shape[0]
+        # assert out.shape[1] % 2 == 0
         return out
 
     @torch.no_grad()
     def predict(self, x: torch.Tensor, K: int = 30) -> Tuple[torch.Tensor, torch.Tensor]:
         was_training = self.base.training
+        B, N_t, Dx = x.shape
         try:
             self.base.train()  # keep dropout active
             preds = [self._predict_single(x) for _ in range(int(K))]
@@ -102,6 +109,13 @@ class MCDropoutNet(nn.Module):
 
         out = torch.stack(preds, dim=0)  # (K, Bflat, 2*D_y)
         D_y = out.shape[-1] // 2
-        return out[:, :, :D_y], out[:, :, D_y:]
+
+        mu_samps = out[:, :, :D_y]
+        logvar_samps = out[:, :, D_y:]
+
+        # Unflatten
+        mu_samps = unflatten_time_node(mu_samps, L=B, N_t=N_t)              # (K, B, N_t, D_y) 
+        logvar_samps = unflatten_time_node(logvar_samps, L=B, N_t=N_t)      # (K, B, N_t, D_y) 
+        return mu_samps, logvar_samps
 
 

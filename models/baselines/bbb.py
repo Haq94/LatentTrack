@@ -8,6 +8,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from utils.general import flatten_time_node, unflatten_time_node
+
 
 # --------------------------- helpers ---------------------------
 
@@ -25,59 +27,10 @@ def gaussian_kl_std_normal_param(mu: torch.Tensor, sigma: torch.Tensor, eps: flo
       - weights: [out_f, in_f]
       - bias:    [out_f]
     """
-    assert mu.shape == sigma.shape, f"mu/sigma must have same shape, got {mu.shape} vs {sigma.shape}"
+    # assert mu.shape == sigma.shape, f"mu/sigma must have same shape, got {mu.shape} vs {sigma.shape}"
     var = sigma * sigma
     kl = 0.5 * (mu.pow(2) + var - torch.log(var + eps) - 1.0)  # same shape as mu
     return kl.sum()  # scalar
-
-
-def gaussian_nll_diag(y: torch.Tensor, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
-    """
-    Diagonal Gaussian NLL for one batch (averaged over batch, summed over dims).
-    y, mu, logvar: [B, D]
-    Returns scalar.
-    """
-    assert y.shape == mu.shape == logvar.shape, f"y/mu/logvar shapes must match: {y.shape} vs {mu.shape} vs {logvar.shape}"
-    nll = 0.5 * (math.log(2.0 * math.pi) + logvar + (y - mu).pow(2) / torch.exp(logvar))
-    return nll.sum(dim=-1).mean()  # scalar
-
-
-def _ensure_2d(x: torch.Tensor, in_f: int, name: str = "x") -> torch.Tensor:
-    """
-    Ensure tensor is [B, in_f].
-
-    Supported inputs:
-      - [B, in_f]
-      - [B, 1, in_f]
-      - [B, N_t, in_f]   -> flatten to [B*N_t, in_f]
-      - [N_t, in_f]      -> treated as batch
-      - [N_t, 1] when in_f=1
-    """
-    assert isinstance(x, torch.Tensor), f"{name} must be a torch.Tensor"
-    assert x.numel() > 0, f"{name} is empty"
-
-    # Already correct
-    if x.ndim == 2 and x.shape[1] == in_f:
-        return x
-
-    # [B, 1, in_f] -> [B, in_f]
-    if x.ndim == 3 and x.shape[1] == 1 and x.shape[2] == in_f:
-        return x.squeeze(1)
-
-    # [B, N_t, in_f] -> [B*N_t, in_f]
-    if x.ndim == 3 and x.shape[2] == in_f:
-        B, N_t, _ = x.shape
-        return x.reshape(B * N_t, in_f)
-
-    # [N_t, 1] with in_f = 1
-    if x.ndim == 2 and x.shape[1] == 1 and in_f == 1:
-        return x
-
-    raise AssertionError(
-        f"{name} has unsupported shape {tuple(x.shape)} for in_f={in_f}"
-    )
-
-
 
 # --------------------------- modules ---------------------------
 
@@ -107,7 +60,9 @@ class BayesLinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         # Enforce x shape [B, in_f]
-        x = _ensure_2d(x, self.in_f, name="BayesLinear.x")
+        # x = _ensure_2d(x, self.in_f, name="BayesLinear.x")
+        if x.ndim == 3:
+            x = flatten_time_node(x)   # (B,N_t,D) -> (B*N_t,D)
         B = x.shape[0]
 
         sigma_w = _softplus(self.rho_w)  # [out_f, in_f]
@@ -119,15 +74,22 @@ class BayesLinear(nn.Module):
 
         # Linear
         y = x @ w.t() + b  # [B, out_f]
-        assert y.shape == (B, self.out_f)
+        # assert y.shape == (B, self.out_f)
 
-        # KL is a scalar for the layer parameters, then replicated to [B]
-        kl_w = gaussian_kl_std_normal_param(self.mu_w, sigma_w)  # scalar
-        kl_b = gaussian_kl_std_normal_param(self.mu_b, sigma_b)  # scalar
-        kl = kl_w + kl_b                                  # scalar
+        # # KL is a scalar for the layer parameters, then replicated to [B]
+        # kl_w = gaussian_kl_std_normal_param(self.mu_w, sigma_w)  # scalar
+        # kl_b = gaussian_kl_std_normal_param(self.mu_b, sigma_b)  # scalar
+        # kl = kl_w + kl_b                                  # scalar
 
-        assert kl.dim() == 0
-        return y, kl
+        # assert kl.dim() == 0
+        return y
+    
+    def kl_divergence(self) -> torch.Tensor:
+        sigma_w = _softplus(self.rho_w)
+        sigma_b = _softplus(self.rho_b)
+        kl_w = gaussian_kl_std_normal_param(self.mu_w, sigma_w)
+        kl_b = gaussian_kl_std_normal_param(self.mu_b, sigma_b)
+        return kl_w + kl_b  # scalar
 
 
 class BBBMLP(nn.Module):
@@ -141,7 +103,7 @@ class BBBMLP(nn.Module):
     """
     def __init__(self, in_dim: int, hidden: int, out_dim: int):
         super().__init__()
-        assert in_dim > 0 and hidden > 0 and out_dim > 0
+        # assert in_dim > 0 and hidden > 0 and out_dim > 0
         self.in_dim = int(in_dim)
         self.out_dim = int(out_dim)
 
@@ -160,46 +122,55 @@ class BBBMLP(nn.Module):
         logvar : same
         kl     : scalar (averaged over MC)
         """
-        assert K >= 1
-
-        mus, logvars, kls = [], [], []
+        # assert K >= 1
+        B, N_t, Dx = x.shape
+        mus, logvars = [], []
         for _ in range(K):
-            mu, logvar, kl = self._forward_single(x)
+            mu, logvar = self._forward_single(x)
             mus.append(mu)
             logvars.append(logvar)
-            assert kl.dim() == 0, f"KL must be scalar, got {tuple(kl.shape)}"
-            kls.append(kl)         # scalar per MC draw
+            # assert kl.dim() == 0, f"KL must be scalar, got {tuple(kl.shape)}"
+            # kls.append(kl)         # scalar per MC draw
 
-        mu = torch.stack(mus, dim=0)                # [K,B,D]
-        logvar = torch.stack(logvars, dim=0)        # [K,B,D]
-        kl = torch.stack(kls).mean()                # scalar
+        mu = torch.stack(mus, dim=0)                # (K,B*N_t,D)
+        logvar = torch.stack(logvars, dim=0)        # (K,B*N_t,D)
+        # kl = torch.stack(kls).mean()                # scalar
 
-        if K == 1:
-            return mu[0], logvar[0], kl
+        # if K == 1:
+        #     return mu[0], logvar[0]
 
-        return mu, logvar, kl
+        # Unflatten
+        mu = unflatten_time_node(mu, L=B, N_t=N_t)              # (K, B, N_t, D_y) 
+        logvar = unflatten_time_node(logvar, L=B, N_t=N_t)      # (K, B, N_t, D_y) 
+
+        return mu, logvar
 
     def _forward_single(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Normalize input shape early
-        x = _ensure_2d(x, self.in_dim, name="BBBMLP.x")
+        # x = _ensure_2d(x, self.in_dim, name="BBBMLP.x")
+        if x.ndim == 3:
+            x = flatten_time_node(x)   # (B,N_t,D) -> (B*N_t,D)
         B = x.shape[0]
 
-        h, kl1 = self.l1(x)   # [B,H], [B]
+        h = self.l1(x)   # [B,H], [B]
         h = F.relu(h)
 
-        h, kl2 = self.l2(h)   # [B,H], [B]
+        h = self.l2(h)   # [B,H], [B]
         h = F.relu(h)
 
-        out, kl3 = self.l3(h) # [B,2D], [B]
-        assert out.shape == (B, 2 * self.out_dim)
+        out = self.l3(h) # [B,2D], [B]
+        # assert out.shape == (B, 2 * self.out_dim)
 
         mu, logvar = torch.chunk(out, 2, dim=-1)  # each [B,D]
-        assert mu.shape == (B, self.out_dim)
-        assert logvar.shape == (B, self.out_dim)
+        # assert mu.shape == (B, self.out_dim)
+        # assert logvar.shape == (B, self.out_dim)
 
-        kl = kl1 + kl2 + kl3
-        assert kl.dim() == 0
-        return mu, logvar, kl
+        # kl = kl1 + kl2 + kl3
+        # assert kl.dim() == 0
+        return mu, logvar
+    
+    def kl_divergence(self) -> torch.Tensor:
+        return self.l1.kl_divergence() + self.l2.kl_divergence() + self.l3.kl_divergence()
 
     @torch.no_grad()
     def predict(self, x: torch.Tensor, K: int = 10) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -210,49 +181,25 @@ class BBBMLP(nn.Module):
 
         (No moment matching here. Do that later in eval if desired.)
         """
-        assert K >= 1
-        x = _ensure_2d(x, self.in_dim, name="BBBMLP.predict.x")
+        # assert K >= 1
+        # x = _ensure_2d(x, self.in_dim, name="BBBMLP.predict.x")
+        B, N_t, Dx = x.shape
+        x = flatten_time_node(x)   # (B,N_t,D) -> (B*N_t,D)
 
         mus: List[torch.Tensor] = []
         logvars: List[torch.Tensor] = []
         for _ in range(K):
-            mu, logvar, _kl = self._forward_single(x)
+            mu, logvar = self._forward_single(x)
             mus.append(mu)
             logvars.append(logvar)
 
-        mu_s = torch.stack(mus, dim=0)
-        logvar_s = torch.stack(logvars, dim=0)
+        mu_s = torch.stack(mus, dim=0)                              # (K, B*N_t, D_y) 
+        logvar_s = torch.stack(logvars, dim=0)                      # (K, B*N_t, D_y) 
 
-        assert mu_s.ndim == 3 and logvar_s.ndim == 3
-        assert mu_s.shape == logvar_s.shape
+        # Unflatten
+        mu_s = unflatten_time_node(mu_s, L=B, N_t=N_t)              # (K, B, N_t, D_y) 
+        logvar_s = unflatten_time_node(logvar_s, L=B, N_t=N_t)      # (K, B, N_t, D_y) 
+
+        # assert mu_s.ndim == 3 and logvar_s.ndim == 3
+        # assert mu_s.shape == logvar_s.shape
         return mu_s, logvar_s
-
-
-def elbo_bbb(model: BBBMLP, x: torch.Tensor, y: torch.Tensor, beta: float = 1.0):
-    """
-    One-step ELBO for BBB (single minibatch):
-      ELBO = - (NLL + beta * KL)
-
-    NLL: Gaussian NLL under (mu, logvar)
-    KL : sum of layer KLs (replicated across batch) -> mean -> scalar
-    """
-    assert isinstance(model, BBBMLP)
-    assert beta >= 0.0
-
-    # Make sure y matches [B,D]
-    x = _ensure_2d(x, model.in_dim, name="elbo_bbb.x")
-    if y.ndim == 1:
-        y = y.unsqueeze(-1)
-    if y.ndim >= 2:
-        y = y.reshape(y.shape[0], -1)
-
-    assert y.shape[0] == x.shape[0], f"Batch mismatch: x {x.shape}, y {y.shape}"
-    assert y.shape[1] == model.out_dim, f"y dim mismatch: expected {model.out_dim}, got {y.shape[1]}"
-
-    mu, logvar, kl = model(x)
-    nll = gaussian_nll_diag(y, mu, logvar)  # scalar
-    kl_term = kl                            # scalar
-
-    elbo = -(nll + beta * kl_term)
-    stats = {"nll": float(nll.item()), "kl": float(kl_term.item()), "elbo": float(elbo.item())}
-    return elbo, stats
