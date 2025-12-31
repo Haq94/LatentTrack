@@ -30,21 +30,21 @@ def make_common() -> Dict[str, Any]:
             "double": False,
         },
         "train": {
-            "T": 500,             # 12000 samples
-            "epochs": 1,      # 3
+            "T": 300,             # 12000 samples
+            "epochs": 1,      # 15
             "window_static": 256,      # 256
             "stride_static": 32,       # 32
             "window_state": 32,
             "stride_state": np.nan,    # Only applicable for "exact" or "approx", put nan as a placeholder for "chunk"
-            "seeds": [0],           # Note seeds must be seperated by atleast epochs for this data set since we get a ne realization every epoch 
+            "seeds": [0, 100],           # Note seeds must be seperated by atleast epochs for this data set since we get a ne realization every epoch 
             "lr": 3e-4,
             "grad_clip": 1.0,
 
             # Beta scheduler
             "beta_scheduler": "linear",
             "beta_max": 1.0,
-            "beta_warmup_update_static": 300,
-            "beta_warmup_update_state": 300,
+            "beta_warmup_update_static": 1125,       # About 3 epochs for stride_static = 32
+            "beta_warmup_update_state": 1125,        # About 3 epochs for "chunk" and window_state = 32
             "beta_sigmoid_k": 10,
             "beta_min": 0.0,
 
@@ -67,7 +67,7 @@ def make_common() -> Dict[str, Any]:
             "enable_timing": True,
         },
         "eval": {
-            "T_eval": 200,         # 12000 samples
+            "T_eval": 2000,         # 12000 samples
             "batch_size_eval": 200,
             "seed_eval": 1234,
             "K_eval": 100,

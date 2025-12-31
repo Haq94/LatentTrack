@@ -16,6 +16,9 @@ import torch.nn.functional as F
 
 from utils.general import flatten_time_node
 
+LOGVAR_CLAMP_MIN = -16
+LOGVAR_CLAMP_MAX = 6
+
 def _ensure_BND(x: torch.Tensor) -> torch.Tensor:
     """
     Make x shape (B, N, D). Accepts (B,D) or (B,N,D).
@@ -89,10 +92,12 @@ class VRNN(nn.Module):
         # Prior p(z_t | h_{t-1})
         p_stats = self.prior(h_prev)
         mu_p, logvar_p = torch.chunk(p_stats, 2, dim=-1)
+        logvar_p = logvar_p.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
 
         # Posterior q(z_t | x_bar, y_bar, h_{t-1})
         enc_stats = self.enc(torch.cat([h_prev, x_bar, y_bar], dim=-1))
         mu_q, logvar_q = torch.chunk(enc_stats, 2, dim=-1)
+        logvar_q = logvar_q.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
         std_q = torch.exp(0.5 * logvar_q)
 
         # KL(q || p): analytic
@@ -124,8 +129,9 @@ class VRNN(nn.Module):
 
             dec_stats = self.dec(torch.cat([h_rep, z_rep, x_flat], dim=-1))     # (B*N_t, 2*D_y)
             mu_y, logvar_y = torch.chunk(dec_stats, 2, dim=-1)                  # (B*N_t,D_y)
+            logvar_y = logvar_y.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
 
-            var_y = torch.exp(logvar_y).clamp_min(1e-12)
+            var_y = torch.exp(logvar_y)
             logvar_y_eff = torch.log(var_y)
             nll_terms = 0.5 * (
                 math.log(2 * math.pi)
@@ -152,6 +158,91 @@ class VRNN(nn.Module):
 
         x_t can be (B,Dx) or (B,N_t,Dx).
         Returns:
+        mu_y_samps: (K, B*N_t, D_y)
+        logvar_y_samps: (K, B*N_t, D_y)
+        """
+        x_bnd = _ensure_BND(x_t)
+        B, N_t, D_x = x_bnd.shape
+        x_bar = _pool_mean_BD(x_bnd)           # (B, D_x)
+        x_flat = flatten_time_node(x_bnd)      # (B*N_t, D_x)
+
+        # allow (1,B,H) or (B,H)
+        if h_prev.dim() == 3:
+            h_prev2 = h_prev.squeeze(0)
+        else:
+            h_prev2 = h_prev
+
+        K = int(K)
+        if K < 1:
+            raise ValueError(f"K must be >= 1, got {K}")
+
+        # Prior p(z_t | h_{t-1})
+        p_stats = self.prior(h_prev2)
+        mu_p, logvar_p = torch.chunk(p_stats, 2, dim=-1)
+        logvar_p = logvar_p.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+        std_p = torch.exp(0.5 * logvar_p)
+
+        # Sample all z at once: (K,B,z)
+        eps = torch.stack([torch.randn_like(std_p) for _ in range(K)], dim=0)  # (K,B,z)
+        z = mu_p.unsqueeze(0) + std_p.unsqueeze(0) * eps           # (K,B,z)
+        z_kb = z.reshape(K * B, self.z_dim)                        # (K*B,z)
+
+        # GRU update per sample: treat as batch (K*B)
+        phi_x_bar = self.phi_x(x_bar)                              # (B, latent_dim)
+        phi_x_kb = phi_x_bar.unsqueeze(0).expand(K, B, self.latent_dim).reshape(K * B, self.latent_dim)
+
+        phi_z_kb = self.phi_z(z_kb)                                # (K*B, latent_dim)
+
+        gru_in_kb = torch.cat([phi_x_kb, phi_z_kb], dim=-1)         # (K*B, 2*latent_dim)
+        h_prev_kb = h_prev2.unsqueeze(0).expand(K, B, self.h_dim).reshape(K * B, self.h_dim)
+
+        h_kb = self.gru(gru_in_kb, h_prev_kb)                      # (K*B, h_dim)
+
+        # Decode per point: expand h and z to match (K*B*N_t, ·)
+        h_rep = h_kb.repeat_interleave(N_t, dim=0)                 # (K*B*N_t, h_dim)
+        z_rep = z_kb.repeat_interleave(N_t, dim=0)                 # (K*B*N_t, z_dim)
+        x_rep = x_flat.unsqueeze(0).expand(K, B * N_t, D_x).reshape(K * B * N_t, D_x)
+
+        dec_stats = self.dec(torch.cat([h_rep, z_rep, x_rep], dim=-1))  # (K*B*N_t, 2*D_y)
+        mu_y, logvar_y = torch.chunk(dec_stats, 2, dim=-1)             # (K*B*N_t, D_y)
+        logvar_y = logvar_y.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+
+        mu_y = mu_y.view(K, B * N_t, self.y_dim)
+        logvar_y = logvar_y.view(K, B * N_t, self.y_dim)
+        return mu_y, logvar_y
+
+    @torch.no_grad()
+    def update_state(self, h_prev: torch.Tensor, x_t: torch.Tensor, y_t: torch.Tensor, K: int = 1, double: Optional[bool] = True) -> torch.Tensor:
+        """
+        Filtering update (posterior -> update h). Uses pooled (x_bar,y_bar).
+        """
+        dtype = torch.float64 if double else torch.float32
+        x_bnd = _ensure_BND(x_t)
+        y_bnd = _ensure_BND(y_t)
+        x_bar = _pool_mean_BD(x_bnd)
+        y_bar = _pool_mean_BD(y_bnd)
+
+        enc_stats = self.enc(torch.cat([h_prev, x_bar, y_bar], dim=-1))
+        mu_q, logvar_q = torch.chunk(enc_stats, 2, dim=-1)
+        logvar_q = logvar_q.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+        std_q = torch.exp(0.5 * logvar_q)
+
+        h_acc = torch.zeros_like(h_prev, dtype=dtype)
+
+        for _ in range(int(K)):
+            z_t = mu_q + std_q * torch.randn_like(std_q)
+            gru_in = torch.cat([self.phi_x(x_bar), self.phi_z(z_t)], dim=-1)
+            h_acc = h_acc + self.gru(gru_in, h_prev)
+
+        return h_acc / float(K)
+    
+    @torch.no_grad()
+    def _predict_reference(self, h_prev: torch.Tensor, x_t: torch.Tensor, K: int = 10):
+        """
+        Prior predictive samples.
+
+        x_t can be (B,Dx) or (B,N_t,Dx).
+        Returns:
           mu_y_samps: (K, B*N_t, D_y)  (same as your other baselines expect)
           logvar_y_samps: (K, B*N_t, D_y)
         """
@@ -163,6 +254,7 @@ class VRNN(nn.Module):
 
         p_stats = self.prior(h_prev)
         mu_p, logvar_p = torch.chunk(p_stats, 2, dim=-1)
+        logvar_p = logvar_p.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
         std_p = torch.exp(0.5 * logvar_p)
 
         mu_y_arr, logvar_y_arr = [], []
@@ -178,33 +270,10 @@ class VRNN(nn.Module):
 
             dec_stats = self.dec(torch.cat([h_rep, z_rep, x_flat], dim=-1))
             mu_y, logvar_y = torch.chunk(dec_stats, 2, dim=-1)  # (B*N_t,D_y)
-            logvar_y = logvar_y.clamp(min=math.log(1e-12), max=20.0)
+            logvar_y = logvar_y.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+            # logvar_y = logvar_y.clamp(min=math.log(1e-12), max=20.0)
 
             mu_y_arr.append(mu_y)
             logvar_y_arr.append(logvar_y)
 
         return torch.stack(mu_y_arr, dim=0), torch.stack(logvar_y_arr, dim=0)
-
-    @torch.no_grad()
-    def update_state(self, h_prev: torch.Tensor, x_t: torch.Tensor, y_t: torch.Tensor, K: int = 1, double: Optional[bool] = True) -> torch.Tensor:
-        """
-        Filtering update (posterior -> update h). Uses pooled (x_bar,y_bar).
-        """
-        dtype = torch.float64 if double else torch.float32
-        x_bnd = _ensure_BND(x_t)
-        y_bnd = _ensure_BND(y_t)
-        x_bar = _pool_mean_BD(x_bnd)
-        y_bar = _pool_mean_BD(y_bnd)
-
-        enc_stats = self.enc(torch.cat([h_prev, x_bar, y_bar], dim=-1))
-        mu_q, logvar_q = torch.chunk(enc_stats, 2, dim=-1)
-        std_q = torch.exp(0.5 * logvar_q)
-
-        h_acc = torch.zeros_like(h_prev, dtype=dtype)
-
-        for _ in range(int(K)):
-            z_t = mu_q + std_q * torch.randn_like(std_q)
-            gru_in = torch.cat([self.phi_x(x_bar), self.phi_z(z_t)], dim=-1)
-            h_acc = h_acc + self.gru(gru_in, h_prev)
-
-        return h_acc / float(K)

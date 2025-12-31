@@ -8,6 +8,10 @@ import torch.nn as nn
 from utils.general import flatten_time_node, unflatten_time_node
 
 
+LOGVAR_CLAMP_MIN = -16
+LOGVAR_CLAMP_MAX = 6
+
+
 def _ensure_BND(x: torch.Tensor) -> torch.Tensor:
     if x.ndim == 2:
         return x.unsqueeze(1)
@@ -63,6 +67,7 @@ class DeepEnsemble(nn.Module):
 
         mu_samps = out[:, :, :D_y]                        # (M, Bflat, D_y)
         logvar_samps = out[:, :, D_y:]                    # (M, Bflat, D_y)
+        logvar_samps = logvar_samps.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
 
         # Unflatten
         mu_samps = unflatten_time_node(mu_samps, L=B, N_t=N_t)              # (M, B, N_t, D_y) 
@@ -77,6 +82,8 @@ class DeepEnsemble(nn.Module):
         # if B != 1:
         #     raise ValueError(f"DeepEnsemble.predict expects online batch B=1, got B={B}")
         mu_samps, logvar_samps = self.forward(x, K=K)  # (M, N_t, D_y) since Bflat=N_t
+        logvar_samps = logvar_samps.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+
 
         return mu_samps, logvar_samps
 

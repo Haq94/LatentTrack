@@ -8,21 +8,22 @@
     "double": false
   },
   "train": {
-    "T": 500,
+    "T": 300,
     "epochs": 1,
     "window_static": 256,
     "stride_static": 32,
     "window_state": 32,
     "stride_state": NaN,
     "seeds": [
-      0
+      0,
+      100
     ],
     "lr": 0.0003,
     "grad_clip": 1.0,
     "beta_scheduler": "linear",
     "beta_max": 1.0,
-    "beta_warmup_update_static": 300,
-    "beta_warmup_update_state": 300,
+    "beta_warmup_update_static": 1125,
+    "beta_warmup_update_state": 1125,
     "beta_sigmoid_k": 10,
     "beta_min": 0.0,
     "weighting": "fixed_recency",
@@ -35,7 +36,7 @@
     "enable_timing": true
   },
   "eval": {
-    "T_eval": 200,
+    "T_eval": 2000,
     "batch_size_eval": 200,
     "seed_eval": 1234,
     "K_eval": 100

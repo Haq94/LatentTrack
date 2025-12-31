@@ -402,7 +402,7 @@ class Trainer:
         cfg = eval_cfg  # dict or namespace
 
         device = self._cfg_get(cfg, "device", "cuda" if torch.cuda.is_available() else "cpu")
-        T_eval = int(cfg.T_eval)
+        T_eval = cfg.T_eval
         seed_eval = int(cfg.seed_eval)
         N_t_cfg = int(cfg.N_t)
         K_eval = int(cfg.K_eval)
@@ -757,8 +757,8 @@ class Trainer:
             if (t_i % print_every) == 0:
                 print(f"[{cfg.config_stem}][EVAL] t = {t_i}/{num_data}")
 
-            x = _ensure_BND(x.to(device))  # (1, N_t, D_x)
-            y = _ensure_BND(y.to(device))  # (1, N_t, D_y)
+            x = x.to(device)  # (1, N_t, D_x)
+            y = y.to(device)  # (1, N_t, D_y)
 
             if x.ndim != 3 or y.ndim != 3:
                 raise ValueError(f"Expected (B,N,D). Got x={x.shape}, y={y.shape}")
@@ -773,6 +773,7 @@ class Trainer:
             # 1) PRIOR predictive samples
             # -----------------------------
             mu_samps_flat, logvar_samps_flat = model.predict(h_prev=h, x_t=x, K=K_eval)  # (K, B*N_t, D_y)
+            # mu_samps_flat, logvar_samps_flat = model._predict_reference(h_prev=h, x_t=x, K=K_eval)  # (K, B*N_t, D_y)
             # if mu_samps_flat.ndim != 3 or logvar_samps_flat.ndim != 3:
             #     raise ValueError(
             #         f"model.predict must return (K,B*N_t,D_y). Got mu {mu_samps_flat.shape}, logvar {logvar_samps_flat.shape}"
@@ -1096,6 +1097,7 @@ class Trainer:
 
                     if model_name == "BBB":
                         kl_u = model.kl_divergence()  # scalar, grad-enabled
+                        kl_u = kl_u/float(L)
                         # weighted loss is defined per-u; broadcast KL across window
                         loss_terms = loss_terms + beta_u * kl_u  # (L,) via broadcast
 
@@ -1433,11 +1435,12 @@ class Trainer:
                     nlls_acc: List[float] = []
                     kls_acc: List[float] = []
 
+                    beta_u = beta_scheduler(update_run)
+
                     for t in range(T):
                         x_t = x_seq[t : t + 1]
                         y_t = y_seq[t : t + 1]
 
-                        beta_u = beta_scheduler(update_run)
                         loss_t, stats_t, h = model.elbo_step(h, x_t, y_t, beta=beta_u, K=K_train)
 
                         losses_acc.append(loss_t)
@@ -1449,8 +1452,7 @@ class Trainer:
                         # logs["loss"] += float(loss_t.item())
 
                         # stride update inside the chunk (but not at the window end)
-                        in_window = (t - t0 + 1)
-                        do_window_end = (in_window == W) or (t == T - 1)
+                        do_window_end = ((t + 1) % W == 0) or (t == T - 1)
 
                         if do_window_end:
                             w = _weights_from_nlls(nlls_acc, double=double)  # [L]
@@ -1489,11 +1491,11 @@ class Trainer:
                             nlls_acc.clear()
                             kls_acc.clear()
 
-                            t0 = t + 1
                             weighter.reset()
 
                             update_run += 1
                             update_epoch += 1
+                            beta_u = beta_scheduler(update_run)
 
                 # -------------------------------------------------
                 # STYLE 3: APPROX (micro-steps + window-end TBPTT replay)
@@ -1704,7 +1706,7 @@ if __name__ == "__main__":
     # model_list = ["LT_structured", "LT_unstructured", "VRNN", "DSSM", "MC-DO", "BBB", "DeepEns"] 
     # model_list = ["MC-DO", "DeepEns", "BBB"]
     model_list = ["LT_structured", "LT_unstructured", "VRNN", "DSSM"]
-    # model_list = ["BBB", "LT_structured"]
+    # model_list = ["LT_structured"]
 
     data_set = "synthetic_e1"
 

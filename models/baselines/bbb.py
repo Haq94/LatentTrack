@@ -13,6 +13,9 @@ from utils.general import flatten_time_node, unflatten_time_node
 
 # --------------------------- helpers ---------------------------
 
+LOGVAR_CLAMP_MIN = -16
+LOGVAR_CLAMP_MAX = 6
+
 def _softplus(x: torch.Tensor) -> torch.Tensor:
     """Numerically stable softplus."""
     return F.softplus(x)
@@ -162,6 +165,7 @@ class BBBMLP(nn.Module):
         # assert out.shape == (B, 2 * self.out_dim)
 
         mu, logvar = torch.chunk(out, 2, dim=-1)  # each [B,D]
+        logvar = logvar.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
         # assert mu.shape == (B, self.out_dim)
         # assert logvar.shape == (B, self.out_dim)
 
@@ -190,6 +194,7 @@ class BBBMLP(nn.Module):
         logvars: List[torch.Tensor] = []
         for _ in range(K):
             mu, logvar = self._forward_single(x)
+            logvar = logvar.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
             mus.append(mu)
             logvars.append(logvar)
 

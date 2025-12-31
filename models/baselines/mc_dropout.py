@@ -7,6 +7,9 @@ import torch.nn as nn
 
 from utils.general import flatten_time_node, unflatten_time_node
 
+LOGVAR_CLAMP_MIN = -16
+LOGVAR_CLAMP_MAX = 6
+
 
 class MCDropoutNet(nn.Module):
     """
@@ -75,6 +78,7 @@ class MCDropoutNet(nn.Module):
 
         mu_samps = out[:,:,:D_y]                                       # (K, Bflat, D_y)
         logvar_samps = out[:,:,D_y:]                                   # (K, Bflat, D_y)
+        logvar_samps = logvar_samps.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
 
         # Unflatten
         mu_samps = unflatten_time_node(mu_samps, L=B, N_t=N_t)              # (K, B, N_t, D_y) 
@@ -112,6 +116,7 @@ class MCDropoutNet(nn.Module):
 
         mu_samps = out[:, :, :D_y]
         logvar_samps = out[:, :, D_y:]
+        logvar_samps = logvar_samps.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
 
         # Unflatten
         mu_samps = unflatten_time_node(mu_samps, L=B, N_t=N_t)              # (K, B, N_t, D_y) 

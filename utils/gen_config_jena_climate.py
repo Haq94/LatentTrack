@@ -32,21 +32,21 @@ def make_common() -> Dict[str, Any]:
             "split_frac": 0.7,
             "horizon": 6,
             "downsample": 6,
-            "T": 500,             # Maximum number of samples used for training (only used for smoke test)
-            "epochs": 1,        # 5
+            "T": np.inf,             # Maximum number of samples used for training (only used for smoke test, set to np.inf)
+            "epochs": 15,        # 5
             "window_static": 256,      # 256
             "stride_static": 32,       # 32
             "window_state": 256,
             "stride_state": np.nan, # Only applicable for "exact" or "approx", put nan as a placeholder for "chunk"
-            "seeds": [0],
+            "seeds": [0, 100],
             "lr": 1e-4,
             "grad_clip": 1.0,
 
             # Beta scheduler
             "beta_scheduler": "linear",
             "beta_max": 1.0,
-            "beta_warmup_update_static": 512,
-            "beta_warmup_update_state": 150,
+            "beta_warmup_update_static": 4600,      # roughly 3 epochs for a stride_static of 32
+            "beta_warmup_update_state": 575,        # Roughly 3 epochs for "chunk" with a window_state of 256
             "beta_sigmoid_k": 10,
             "beta_min": 0.0,
 
@@ -71,8 +71,8 @@ def make_common() -> Dict[str, Any]:
         "eval": {
             "horizon": 6,
             "downsample": 6,
-            "T_eval": 200,         # Maximum number of samples used for eval (only used for smoke test)
-            "batch_size_eval": 200,
+            "T_eval": np.inf,         # Maximum number of samples used for eval (only used for smoke test set to np.inf for full run)
+            "batch_size_eval": 200,   # Only used for static models
             "seed_eval": 1234,
             "K_eval": 100,
         },

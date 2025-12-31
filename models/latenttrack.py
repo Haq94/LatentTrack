@@ -17,7 +17,7 @@ from utils.general import flatten_time_node
 # ------------------------------- helpers -------------------------------
 
 LOGVAR_CLAMP_MIN = -16
-LOGVAR_CLAMP_MAX = 12
+LOGVAR_CLAMP_MAX = 6
 
 def _ensure_BND(x: torch.Tensor) -> torch.Tensor:
     """Make x shape (B, N, D). Accepts (B,D) or (B,N,D)."""
@@ -40,7 +40,8 @@ def nll_gaussian(y: torch.Tensor, mu: torch.Tensor, logvar: torch.Tensor) -> tor
     """
     # clamp logvar for stability (avoid tiny/huge variances)
     logvar = logvar.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)  # std ~ [exp(LOGVAR_CLAMP_MIN/2), exp(LOGVAR_CLAMP_MAX/2)]
-    var = torch.exp(logvar).clamp_min(1e-12)
+    var = torch.exp(logvar)
+    # var = torch.exp(logvar).clamp_min(1e-12)
     return 0.5 * (math.log(2.0 * math.pi) + logvar + (y - mu) ** 2 / var)
 
 
@@ -331,6 +332,8 @@ class LatentTrack(nn.Module):
             else:
                 mu, logvar = self._apply_lt_full(x_flat, theta)
 
+            logvar = logvar.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+
             nll_terms = nll_gaussian(y_flat, mu, logvar)          # (B*N, D_y)
             nll_k = nll_terms.sum(dim=-1).view(B, N).sum(dim=-1).mean()  # scalar (sum over points, mean over batch)
             nll_sum = nll_sum + nll_k
@@ -356,13 +359,137 @@ class LatentTrack(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Returns a *mixture* sample set:
+        mu     : (K, Bflat, D_y)
+        logvar : (K, Bflat, D_y)
+
+        where Bflat = B*N_t if x_t is (B,N_t,Dx), else B if x_t is (B,Dx).
+        """
+        B, N_t, D_x = x_t.shape
+        x_flat = flatten_time_node(x_t)  # (B*N_t, D_x)
+
+        K = int(K)
+        if K < 1:
+            raise ValueError(f"K must be >= 1, got {K}")
+
+        structured = bool(self.structured)
+
+        # --- Branch 1: unstructured predictive via prior p(z_t|h_{t-1}) ---
+        if not structured:
+            p = self.prior_dist(h_prev)            # Normal over (B,z)
+            z = p.sample((K,))                     # (K,B,z)  (matches old predict's sampling call)
+
+            z_kb = z.reshape(K * B, self.z_dim)    # (K*B,z)
+            theta_kb = self.hyper(z_kb)            # (K*B,P)
+            theta_rep = theta_kb.repeat_interleave(N_t, dim=0)  # (K*B*N_t,P)
+
+            x_rep = x_flat.unsqueeze(0).expand(K, B * N_t, D_x).reshape(K * B * N_t, D_x)
+
+            if self.lt_head_only:
+                mu_flat, logvar_flat = self._apply_lt_head(x_rep, theta_rep)
+            else:
+                mu_flat, logvar_flat = self._apply_lt_full(x_rep, theta_rep)
+            logvar_flat = logvar_flat.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+
+            mu = mu_flat.view(K, B * N_t, self.y_dim)
+            logvar = logvar_flat.view(K, B * N_t, self.y_dim)
+            return mu, logvar
+
+        # --- Branch 2: structured predictive via transition + q(z_{t-1}|h_{t-1}) ---
+        if not hasattr(self, "transition"):
+            raise RuntimeError("LatentTrack is structured=True but has no transition head.")
+
+        q_tm1 = self.posterior_dist(h_prev)        # Normal over (B,z)
+        z_prev = q_tm1.rsample((K,))               # (K,B,z)  (matches old predict's rsample((K,)))
+
+        # Vectorize transition over (K*B)
+        h_prev2 = h_prev.squeeze(0) if h_prev.dim() == 3 else h_prev
+        h_kb = h_prev2.unsqueeze(0).expand(K, B, self.h_dim).reshape(K * B, self.h_dim)
+        zprev_kb = z_prev.reshape(K * B, self.z_dim)
+
+        mu_t, logvar_t = self.transition(h_kb, zprev_kb)          # (K*B,z)
+        logvar_t = logvar_t.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+        std_t = torch.exp(0.5 * logvar_t)
+
+        # ---------------- FIX: match old RNG consumption ----------------
+        # Old predict does, for k in range(K):
+        #   z_t = p_t.rsample()  -> consumes noise of shape (B,z) per k
+        # Here we generate that same sequence: K separate randn_like chunks of (B,z)
+        eps_chunks = [torch.randn_like(std_t[k * B:(k + 1) * B]) for k in range(K)]  # list of (B,z)
+        eps = torch.cat(eps_chunks, dim=0)  # (K*B,z)
+        z_t_kb = mu_t + std_t * eps         # (K*B,z)
+        # ----------------------------------------------------------------
+
+        theta_kb = self.hyper(z_t_kb)                              # (K*B,P)
+        theta_rep = theta_kb.repeat_interleave(N_t, dim=0)         # (K*B*N_t,P)
+
+        x_rep = x_flat.unsqueeze(0).expand(K, B * N_t, D_x).reshape(K * B * N_t, D_x)
+
+        if self.lt_head_only:
+            mu_flat, logvar_flat = self._apply_lt_head(x_rep, theta_rep)
+        else:
+            mu_flat, logvar_flat = self._apply_lt_full(x_rep, theta_rep)
+        logvar_flat = logvar_flat.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
+
+        mu = mu_flat.view(K, B * N_t, self.y_dim)
+        logvar = logvar_flat.view(K, B * N_t, self.y_dim)
+        return mu, logvar
+
+    @torch.no_grad()
+    def update_state(self, h_prev, x_t: torch.Tensor, y_t: torch.Tensor, K: Optional[int] = 1, double: Optional[bool] = True) -> torch.Tensor:
+        """
+        Update recurrent state using (x_t, y_t).
+        Supports:
+        x_t: (B, Dx)   or (B, N, Dx)
+        y_t: (B, Dy)   or (B, N, Dy)
+        Returns:
+        h_curr: (1, B, H)
+        (K, double is ignored; kept only for interface symmetry.)
+        """
+        if self.enc is None or self.summ is None:
+            raise RuntimeError("LatentTrack.update_state requires self.enc and self.summ to be set.")
+
+        if x_t.dim() == 2:
+            # Enc returns (B, 1, E)
+            e_t = self.enc(x_t, y_t)                 # (B, 1, E)
+            h_curr = self.summ(h_prev, e_t)          # (1, B, H)
+            return h_curr
+
+        if x_t.dim() != 3:
+            raise ValueError(f"x_t must be (B,D) or (B,N,D). Got {tuple(x_t.shape)}")
+
+        B, N, Dx = x_t.shape
+        Dy = y_t.shape[-1]
+
+        # x_flat = x_t.reshape(B * N, Dx)
+        # y_flat = y_t.reshape(B * N, Dy)
+        x_flat = flatten_time_node(x_t)
+        y_flat = flatten_time_node(y_t)
+
+        e_flat = self.enc(x_flat, y_flat)               # (B*N, 1, E)
+        e_flat = e_flat.squeeze(1)                      # (B*N, E)
+        e_pool = e_flat.reshape(B, N, -1).mean(dim=1)   # (B, E)
+
+        e_t = e_pool.unsqueeze(1)                       # (B, 1, E)
+        h_curr = self.summ(h_prev, e_t)                 # (1, B, H)
+        return h_curr
+
+    
+    @torch.no_grad()
+    def _predict_reference(
+        self,
+        h_prev: torch.Tensor,
+        x_t: torch.Tensor,
+        K: int = 1,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Returns a *mixture* sample set:
         mu      : (K, Bflat, D_y)
         logvar  : (K, Bflat, D_y)
 
         where Bflat = B*N_t if x_t is (B,N_t,Dx), else B if x_t is (B,Dx).
         """
 
-        x_bnd = _ensure_BND(x_t)
+        x_bnd = x_t
         B, N_t, D_x = x_bnd.shape
         # x_flat = x_bnd.reshape(B * N_t, D_x)
         x_flat = flatten_time_node(x_bnd)
@@ -419,48 +546,10 @@ class LatentTrack(nn.Module):
                 mu_k, logvar_k = self._apply_lt_full(x_flat, theta_rep)
 
             mu_list.append(mu_k)
-            logvar_list.append(logvar_k)
+            logvar_list.append(logvar_k.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX))
 
         mu = torch.stack(mu_list, dim=0)    # (K,B*N,Dy)
         logvar = torch.stack(logvar_list, dim=0)  # (K,B*N,Dy)
         return mu, logvar
 
-    @torch.no_grad()
-    def update_state(self, h_prev, x_t: torch.Tensor, y_t: torch.Tensor, K: Optional[int] = 1, double: Optional[bool] = True) -> torch.Tensor:
-        """
-        Update recurrent state using (x_t, y_t).
-        Supports:
-        x_t: (B, Dx)   or (B, N, Dx)
-        y_t: (B, Dy)   or (B, N, Dy)
-        Returns:
-        h_curr: (1, B, H)
-        (K, double is ignored; kept only for interface symmetry.)
-        """
-        if self.enc is None or self.summ is None:
-            raise RuntimeError("LatentTrack.update_state requires self.enc and self.summ to be set.")
-
-        if x_t.dim() == 2:
-            # Enc returns (B, 1, E)
-            e_t = self.enc(x_t, y_t)                 # (B, 1, E)
-            h_curr = self.summ(h_prev, e_t)          # (1, B, H)
-            return h_curr
-
-        if x_t.dim() != 3:
-            raise ValueError(f"x_t must be (B,D) or (B,N,D). Got {tuple(x_t.shape)}")
-
-        B, N, Dx = x_t.shape
-        Dy = y_t.shape[-1]
-
-        # x_flat = x_t.reshape(B * N, Dx)
-        # y_flat = y_t.reshape(B * N, Dy)
-        x_flat = flatten_time_node(x_t)
-        y_flat = flatten_time_node(y_t)
-
-        e_flat = self.enc(x_flat, y_flat)               # (B*N, 1, E)
-        e_flat = e_flat.squeeze(1)                      # (B*N, E)
-        e_pool = e_flat.reshape(B, N, -1).mean(dim=1)   # (B, E)
-
-        e_t = e_pool.unsqueeze(1)                       # (B, 1, E)
-        h_curr = self.summ(h_prev, e_t)                 # (1, B, H)
-        return h_curr
 

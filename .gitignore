@@ -3,3 +3,4 @@ results/
 delete.ipynb
 reshape_smoke_test.py
 reshape_smoke_test2.py
+predict_speed_up_test.py
