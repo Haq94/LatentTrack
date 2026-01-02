@@ -30,13 +30,13 @@ def make_common() -> Dict[str, Any]:
             "double": False,
         },
         "train": {
-            "T": 300,             # 12000 samples
-            "epochs": 1,      # 15
+            "T": 12000,             # 12000 samples
+            "epochs": 5,      # 15
             "window_static": 256,      # 256
             "stride_static": 32,       # 32
             "window_state": 32,
             "stride_state": np.nan,    # Only applicable for "exact" or "approx", put nan as a placeholder for "chunk"
-            "seeds": [0, 100],           # Note seeds must be seperated by atleast epochs for this data set since we get a ne realization every epoch 
+            "seeds": [500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400],           # Note seeds must be seperated by atleast epochs for this data set since we get a ne realization every epoch 
             "lr": 3e-4,
             "grad_clip": 1.0,
 
@@ -61,14 +61,29 @@ def make_common() -> Dict[str, Any]:
             "train_style": "chunk",
 
             # Print every
-            "print_every": 50,
+            "print_every": 100,      # 50/ 100
+
+            # Record stats every
+            "stats_every": 25,      # 25/ 50
 
             # Turn timer on
             "enable_timing": True,
+
+            # AMP optimization
+            "use_amp": False,
+            "amp_dtype": "bf16",        # bf16 or fp16        
+
+            # Compile optimization
+            "use_compile": False,
+            "compile_mode": "reduce-overhead",       # "reduce-overhead" or "max-autotune"
+            "compile_dynamic": True,
+            "compile_fullgraph": False,
+            "compile_backend": "inductor",
+
         },
         "eval": {
-            "T_eval": 2000,         # 12000 samples
-            "batch_size_eval": 200,
+            "T_eval": 12000,         # 12000 samples
+            "batch_size_eval": 200,  # For static baselines
             "seed_eval": 1234,
             "K_eval": 100,
         },

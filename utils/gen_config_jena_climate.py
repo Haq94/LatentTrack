@@ -1,6 +1,7 @@
 # utils/gen_config_jena_climate.py
 from __future__ import annotations
 
+import torch
 import argparse
 import json
 import time
@@ -33,12 +34,12 @@ def make_common() -> Dict[str, Any]:
             "horizon": 6,
             "downsample": 6,
             "T": np.inf,             # Maximum number of samples used for training (only used for smoke test, set to np.inf)
-            "epochs": 15,        # 5
+            "epochs": 6,        # 15
             "window_static": 256,      # 256
             "stride_static": 32,       # 32
             "window_state": 256,
             "stride_state": np.nan, # Only applicable for "exact" or "approx", put nan as a placeholder for "chunk"
-            "seeds": [0, 100],
+            "seeds": [500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400],
             "lr": 1e-4,
             "grad_clip": 1.0,
 
@@ -63,10 +64,24 @@ def make_common() -> Dict[str, Any]:
             "train_style": "chunk",
 
             # Print every
-            "print_every": 50,
+            "print_every": 100,     # 50/ 100
+
+            # Record stats every
+            "stats_every": 25,      # 25/ 50
 
             # Turn timer on
             "enable_timing": True,
+
+            # AMP optimization
+            "use_amp": False,
+            "amp_dtype": "bf16",        # bf16 or fp16 
+
+            # Compile optimization
+            "use_compile": False,
+            "compile_mode": "reduce-overhead",       # "reduce-overhead" or "max-autotune"
+            "compile_dynamic": True,
+            "compile_fullgraph": False,
+            "compile_backend": "inductor",
         },
         "eval": {
             "horizon": 6,

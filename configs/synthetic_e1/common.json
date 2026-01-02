@@ -8,15 +8,23 @@
     "double": false
   },
   "train": {
-    "T": 300,
-    "epochs": 1,
+    "T": 12000,
+    "epochs": 5,
     "window_static": 256,
     "stride_static": 32,
     "window_state": 32,
     "stride_state": NaN,
     "seeds": [
-      0,
-      100
+      500,
+      600,
+      700,
+      800,
+      900,
+      1000,
+      1100,
+      1200,
+      1300,
+      1400
     ],
     "lr": 0.0003,
     "grad_clip": 1.0,
@@ -32,11 +40,19 @@
     "ema_alpha": 0.75,
     "K_train": 1,
     "train_style": "chunk",
-    "print_every": 50,
-    "enable_timing": true
+    "print_every": 100,
+    "stats_every": 25,
+    "enable_timing": true,
+    "use_amp": false,
+    "amp_dtype": "bf16",
+    "use_compile": false,
+    "compile_mode": "reduce-overhead",
+    "compile_dynamic": true,
+    "compile_fullgraph": false,
+    "compile_backend": "inductor"
   },
   "eval": {
-    "T_eval": 2000,
+    "T_eval": 12000,
     "batch_size_eval": 200,
     "seed_eval": 1234,
     "K_eval": 100

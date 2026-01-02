@@ -39,6 +39,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
+import torch._dynamo
+torch._dynamo.config.suppress_errors = True  # keep running
+# and optionally:
+torch._dynamo.config.verbose = True
+
 # ---------------- perf defaults (process-wide) ----------------
 # try:
 #     torch.set_float32_matmul_precision("high")
@@ -73,6 +78,9 @@ from utils.metrics import moment_match, mixture_nll_joint_set, mixture_nll_per_p
 from utils.trainer_return import TrainReturn, MultiSeedTrainReturn
 from utils.param_counter import count_parameters, count_test_parameters
 
+# -------------------- Constants --------------------
+LOG_2PI = math.log(2.0*math.pi)
+
 
 class Trainer:
     """Unified trainer for streaming regression experiments.
@@ -92,7 +100,7 @@ class Trainer:
         # -----------------------------------------------------------
         # 0) pick default config dir, save path, and experiment name
         # -----------------------------------------------------------
-        self.config_path = Path(config_path) if config_path is not None else Path("configs") / "e1_synthetic"
+        self.config_path = Path(config_path) if config_path is not None else Path("configs") / "synthetic_e1"
         self.save_dir = save_dir
         self.exp_name = data_set
 
@@ -150,6 +158,9 @@ class Trainer:
 
         print(f"{model_name} Total Parameter Count: {total_param_count}")
         print(f"{model_name} Test Parameter Count: {test_param_count}")
+
+        cfg.total_param_count = total_param_count
+        cfg.test_param_count = test_param_count
 
     def _save_folder(self, data_set):
         save_dir = getattr(self, "save_dir", None)
@@ -980,7 +991,36 @@ class Trainer:
             model = build_model_from_cfg(vars(cfg)).to(device)
             if double:
                 model = model.double()
+
+            # torch.compile (one-time)
+            use_compile = bool(getattr(cfg, "use_compile", False)) and (device == "cuda") and (not double)
+            compile_mode = str(getattr(cfg, "compile_mode", "reduce-overhead"))
+            compile_dynamic = bool(getattr(cfg, "compile_dynamic", True))
+            compile_fullgraph = bool(getattr(cfg, "compile_fullgraph", False))
+            compile_backend = str(getattr(cfg, "compile_backend", "inductor"))
+
+            if use_compile:
+                try:
+                    model = torch.compile(
+                        model,
+                        backend=compile_backend,
+                        mode=compile_mode,
+                        dynamic=compile_dynamic,
+                        fullgraph=compile_fullgraph,
+                    )
+                except Exception as e:
+                    print(f"[WARN] torch.compile failed; continuing uncompiled. err={type(e).__name__}: {e}")
+
             opt = torch.optim.Adam(model.parameters(), lr=float(cfg.lr))
+
+            # AMP optimization
+            use_amp = bool(getattr(cfg, "use_amp", True)) and (device == "cuda") and (not double)
+            amp_dtype_str = getattr(cfg, "amp_dtype", "bf16")
+            amp_dtype = torch.bfloat16 if amp_dtype_str == "bf16" else torch.float16
+
+            use_scaler = use_amp and (amp_dtype == torch.float16)  # only fp16
+            scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+
 
             # Print parameter count
             self._print_param_count(model, cfg)
@@ -1024,6 +1064,38 @@ class Trainer:
             # Number of updates over the whole run
             update_run = 0
 
+            print_every = cfg.print_every
+            stats_every = cfg.stats_every  # add to cfg; default 1 keeps old behavior
+
+            def _trace_append(step: int, loss_val: float, nll_val: float, kl_val: float, beta_val: float, elbo_val: float):
+                # only called when do_trace True
+                trace["step"].append(float(step))
+                trace["loss"].append(float(loss_val))
+                trace["nll"].append(float(nll_val))
+                if model_name == "BBB":
+                    trace["kl"].append(float(kl_val))
+                    trace["beta"].append(float(beta_val))
+                    trace["elbo"].append(float(elbo_val))
+
+            def _logs_add(loss_val: float, nll_val: float, kl_val: float, elbo_val: float):
+                logs["loss"] += float(loss_val)
+                logs["nll"] += float(nll_val)
+                if model_name == "BBB":
+                    logs["kl"] += float(kl_val)
+                    logs["elbo"] += float(elbo_val)
+
+            def _print_update(t_now: int, T: int, upd_epoch: int, loss_val: float, nll_val: float, kl_val: float, beta_val: float, elbo_val: float):
+                if model_name == "BBB":
+                    print(
+                        f"[{model_key}] ep={ep}/{cfg.epochs} t={t_now}/{T} upd={upd_epoch} "
+                        f"loss={loss_val:.4f} nll={nll_val:.4f} kl={kl_val:.4f} beta={beta_val:.4f} elbo={elbo_val:.4f}"
+                    )
+                else:
+                    print(
+                        f"[{model_key}] ep={ep}/{cfg.epochs} t={t_now}/{T} upd={upd_epoch} "
+                        f"loss={loss_val:.4f} nll={nll_val:.4f}"
+                    )
+
             for ep in range(1, int(cfg.epochs) + 1):
                 x_seq, y_seq = self.materialize_stream(cfg, seed=self._epoch_seed(seed, ep))
                 x_seq = x_seq.to(device)
@@ -1033,9 +1105,11 @@ class Trainer:
                 model.train()
                 weighter.reset()
 
-                logs: Dict[str, float] = {"nll": 0.0}
+                logs: Dict[str, float] = {"loss": 0.0, "nll": 0.0}
                 if model_name == "BBB":
                     logs.update({"kl": 0.0, "elbo": 0.0})
+
+                n_logs = 0  # how many times we added to logs (matches stats_every gating)
 
                 # Number of updates in epoch (resets every epoch)
                 update_epoch = 0
@@ -1043,6 +1117,11 @@ class Trainer:
                 ep_t0 = _now_sync(device) if enable_timing else None
 
                 updates = self.make_update_windows(T=T, window=W, stride=S)
+
+                # Effective sample count: DeepEns uses M, others use K
+                K_eff = int(getattr(model, "M", K))
+
+                LOG_K_eff = math.log(K_eff)
 
                 for (start, end) in updates:
                     x_win = x_seq[start:end]   # (L, N_t, D_x)
@@ -1054,33 +1133,25 @@ class Trainer:
                     if enable_timing:
                         upd_t0 = _now_sync(device)
 
-                    # Effective sample count: DeepEns uses M, others use K
-                    K_eff = int(getattr(model, "M", K))
+                    opt.zero_grad(set_to_none=True)
 
-                    # Universal forward: expect (Samp, Bflat, D_y) OR (Bflat, D_y) -> normalize
-                    mu, logvar = model(x=x_win, K=K_eff)
+                    autocast_device = "cuda" if device == "cuda" else "cpu"
+                    with torch.amp.autocast(device_type=autocast_device, dtype=amp_dtype, enabled=use_amp):
+                        # Universal forward: expect (Samp, Bflat, D_y) OR (Bflat, D_y) -> normalize
+                        mu, logvar = model(x=x_win, K=K_eff)
 
-                    # if mu_out.ndim == 2:
-                    #     mu_out = mu_out.unsqueeze(0)
-                    #     logvar_out = logvar_out.unsqueeze(0)
+                        # Vectorized mixture NLL per time step: nll_vec shape (L,)
+                        y = y_win.unsqueeze(0)  # (1, L, N_t, D_y)
+                        var = torch.exp(logvar).clamp_min(1e-12)
+                        logp = -0.5 * (
+                            LOG_2PI
+                            + torch.log(var)
+                            + (y - mu).pow(2) / var
+                        )  # (Samp, L, N_t, D_y)
 
-                    # K_eff = int(mu.shape[0])  # = K_eff (or 1)
-                    # Bflat should be L*N_t
-                    # mu  = unflatten_time_node(mu_out, L=L, N_t=N_t)  # (Samp, L, N_t, D_y)
-                    # var = unflatten_time_node(torch.exp(logvar_out).clamp_min(1e-12), L=L, N_t=N_t)
-
-                    # Vectorized mixture NLL per time step: nll_vec shape (L,)
-                    y = y_win.unsqueeze(0)  # (1, L, N_t, D_y)
-                    var = torch.exp(logvar).clamp_min(1e-12)
-                    logp = -0.5 * (
-                        math.log(2.0 * math.pi)
-                        + torch.log(var)
-                        + (y - mu).pow(2) / var
-                    )  # (Samp, L, N_t, D_y)
-
-                    logp = logp.sum(dim=-1).sum(dim=-1)  # (Samp, L)
-                    logp_mix = torch.logsumexp(logp, dim=0) - math.log(K_eff)  # (L,)
-                    nll_vec = -logp_mix  # (L,)
+                        logp = logp.sum(dim=-1).sum(dim=-1)  # (Samp, L)
+                        logp_mix = torch.logsumexp(logp, dim=0) - LOG_K_eff # (L,)
+                        nll_vec = -logp_mix  # (L,)
 
                     # Weights from detached NLL vector
                     w = weighter.compute_weights(nll_vec)
@@ -1089,82 +1160,80 @@ class Trainer:
                     den = torch.clamp(w.sum(), min=1e-8)
                     w_norm = w / den  # (L,)
 
-                    # Loss: weighted NLL + (BBB) beta*KL once per update
-                    beta_u = float(beta_scheduler(update_run))
-
                     # Base per-u loss terms
                     loss_terms = nll_vec  # (L,)
 
                     if model_name == "BBB":
                         kl_u = model.kl_divergence()  # scalar, grad-enabled
                         kl_u = kl_u/float(L)
+                        # Loss: weighted NLL + (BBB) beta*KL once per update
+                        beta_u = float(beta_scheduler(update_run))
                         # weighted loss is defined per-u; broadcast KL across window
                         loss_terms = loss_terms + beta_u * kl_u  # (L,) via broadcast
+                    else:
+                        beta_u = np.nan
 
                     loss = (w_norm * loss_terms).sum()
 
-                    # --- define scalars for logging (BBB only) ---
-                    if model_name == "BBB":
-                        kl_u_val = float(kl_u.item())
-                        # Since loss is the (weighted) negative ELBO objective, a simple "elbo proxy" is -loss
-                        elbo_u_val = float(-loss.item())
-                    else:
-                        kl_u_val = 0.0
-                        elbo_u_val = 0.0
-
                     # optimize
-                    opt.zero_grad(set_to_none=True)
-                    loss.backward()
-                    if float(getattr(cfg, "grad_clip", 0.0)) > 0:
-                        nn.utils.clip_grad_norm_(model.parameters(), float(cfg.grad_clip))
-                    opt.step()
+                    # opt.zero_grad(set_to_none=True)
+                    # backward + step
+                    if use_scaler:  # fp16
+                        scaler.scale(loss).backward()
+                        if float(getattr(cfg, "grad_clip", 0.0)) > 0:
+                            scaler.unscale_(opt)
+                            nn.utils.clip_grad_norm_(model.parameters(), float(cfg.grad_clip))
+                        scaler.step(opt)
+                        scaler.update()
+                    else:  # bf16 or amp off
+                        loss.backward()
+                        if float(getattr(cfg, "grad_clip", 0.0)) > 0:
+                            nn.utils.clip_grad_norm_(model.parameters(), float(cfg.grad_clip))
+                        opt.step()
 
                     if enable_timing:
                         update_times_sec.append(_now_sync(device) - upd_t0)
 
-                    # trace/logging
-                    nll_mean = float(nll_vec.mean().item())
-                    trace["step"].append(float(update_run))
-                    trace["loss"].append(float(loss.item()))
-                    trace["nll"].append(nll_mean)
-
-                    if model_name == "BBB":
-                        trace["kl"].append(float(kl_u_val))
-                        trace["elbo"].append(float(elbo_u_val))
-                        trace["beta"].append(float(beta_u))
-
-                    logs["nll"] += nll_mean
-                    if model_name == "BBB":
-                        logs["kl"] += float(kl_u_val)
-                        logs["elbo"] += float(elbo_u_val)
-
-                    if (update_run % int(getattr(cfg, "print_every", 10)) == 0) or (end == T):
-                        if model_name == "BBB":
-                            print(
-                                f"[{model_key}] ep={ep}/{cfg.epochs} t={end}/{T} upd={update_run} "
-                                f"loss={float(loss.item()):.4f} nll={nll_mean:.4f} kl={kl_u_val:.4f} beta={beta_u:.4f} elbo={elbo_u_val:.4f}"
-                            )
-                        else:
-                            print(
-                                f"[{model_key}] ep={ep}/{cfg.epochs} t={end}/{T} upd={update_run} "
-                                f"loss={float(loss.item()):.4f} nll={nll_mean:.4f}"
-                            )
-
+                    # ---- gated trace/log/print (STATIC) ----
                     update_run += 1
                     update_epoch += 1
+
+                    do_trace = (update_run % stats_every == 0)
+                    do_print = (update_epoch % print_every == 0) or (end == T)
+
+                    if do_trace or do_print:
+                        loss_val = float(loss.detach().item())
+                        nll_mean = float(nll_vec.mean().detach().item())
+                        if model_name == "BBB":
+                            kl_val = float(kl_u.detach().item())  # not kl_u_val (either is fine)
+                            elbo_val = float(-loss_val)
+                            beta_val = float(beta_u)
+                        else:
+                            kl_val = 0.0
+                            elbo_val = 0.0
+                            beta_val = 0.0
+
+                    if do_trace:
+                        _logs_add(loss_val, nll_mean, kl_val, elbo_val)
+                        _trace_append(update_run, loss_val, nll_mean, kl_val, beta_val, elbo_val)
+                        n_logs += 1
+
+                    if do_print:
+                        _print_update(end, T, update_epoch, loss_val, nll_mean, kl_val, beta_val, elbo_val)
+                    # ----------------------------------------
 
                 if enable_timing:
                     epoch_times_sec.append(_now_sync(device) - ep_t0)
 
                 # epoch logs
-                denom = max(1, update_epoch)
+                denom = max(1, n_logs)
                 for k in list(logs.keys()):
                     logs[k] /= denom
 
                 if model_name == "BBB":
-                    print(f"[{model_key}][ep {ep}] NLL {logs['nll']:.4f} | KL {logs['kl']:.4f} | ELBO {logs['elbo']:.4f}")
+                    print(f"[{model_key}][ep {ep}] Loss {logs['loss']:.4f} | NLL {logs['nll']:.4f} | KL {logs['kl']:.4f} | ELBO {logs['elbo']:.4f}")
                 else:
-                    print(f"[{model_key}][ep {ep}] NLL {logs['nll']:.4f}")
+                    print(f"[{model_key}][ep {ep}] Loss {logs['loss']:.4f} | NLL {logs['nll']:.4f}")
 
                 last_logs = logs
 
@@ -1286,6 +1355,7 @@ class Trainer:
             lr = cfg.lr
             grad_clip = cfg.grad_clip
             print_every = cfg.print_every
+            stats_every = cfg.stats_every
 
             # rolling/chunk window + stride
             W = cfg.window_state
@@ -1300,7 +1370,36 @@ class Trainer:
             model = build_model_from_cfg(vars(cfg)).to(device)
             if double:
                 model = model.double()
+
+            # torch.compile (one-time)
+            use_compile = bool(getattr(cfg, "use_compile", False)) and (device == "cuda") and (not double)
+            compile_mode = str(getattr(cfg, "compile_mode", "reduce-overhead"))
+            compile_dynamic = bool(getattr(cfg, "compile_dynamic", True))
+            compile_fullgraph = bool(getattr(cfg, "compile_fullgraph", False))
+            compile_backend = str(getattr(cfg, "compile_backend", "inductor"))
+
+            if use_compile:
+                try:
+                    model = torch.compile(
+                        model,
+                        backend=compile_backend,
+                        mode=compile_mode,
+                        dynamic=compile_dynamic,
+                        fullgraph=compile_fullgraph,
+                    )
+                except Exception as e:
+                    print(f"[WARN] compile(model) failed; leaving eager. err={type(e).__name__}: {e}")
+
             opt = torch.optim.Adam(model.parameters(), lr=lr)
+
+            # AMP optimization
+            use_amp = bool(getattr(cfg, "use_amp", True)) and (device == "cuda") and (not double)
+            amp_dtype_str = getattr(cfg, "amp_dtype", "bf16")
+            amp_dtype = torch.bfloat16 if amp_dtype_str == "bf16" else torch.float16
+
+            use_scaler = use_amp and (amp_dtype == torch.float16)  # only fp16
+            scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+
 
             # Print parameter count
             self._print_param_count(model, cfg)
@@ -1319,6 +1418,43 @@ class Trainer:
             update_run = 0
 
             # ===================== helpers ======================
+
+            def _backward_step(loss: torch.Tensor):
+                if use_scaler:   # <-- change this
+                    scaler.scale(loss).backward()
+                    if grad_clip > 0:
+                        scaler.unscale_(opt)
+                        nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    if grad_clip > 0:
+                        nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                    opt.step()
+
+
+            def _trace_append(trace, step, loss_val, nll_val, kl_val, beta_val):
+                trace["step"].append(float(step))
+                trace["loss"].append(float(loss_val))
+                trace["nll"].append(float(nll_val))
+                trace["kl"].append(float(kl_val))
+                trace["beta"].append(float(beta_val))
+
+
+            def _logs_add(logs, loss_val, nll_val, kl_val):
+                logs["loss"] += float(loss_val)
+                if np.isfinite(nll_val):
+                    logs["nll"] += float(nll_val)
+                if np.isfinite(kl_val):
+                    logs["kl"] += float(kl_val)
+
+
+            def _print_update(tag, ep, epochs, t_now, T, update_epoch, loss_val, nll_val, kl_val):
+                print(
+                    f"[{cfg.config_stem}][{tag}] ep={ep}/{epochs} t={t_now}/{T} upd={update_epoch} "
+                    f"loss={loss_val:.4f} nll={nll_val:.4f} kl={kl_val:.4f}{_time_str()}"
+                )
 
             def _weights_from_nlls(nlls_list: List[float], double: Optional[bool] = True) -> torch.Tensor:
                 # returns normalized weights on device, shape [L]
@@ -1340,6 +1476,7 @@ class Trainer:
                 T = int(x_seq.shape[0])
 
                 logs: Dict[str, float] = {"nll": 0.0, "kl": 0.0, "loss": 0.0}
+                n_logs = 0  # denominator for logs (NOT total steps)
 
                 update_epoch = 0
 
@@ -1375,54 +1512,51 @@ class Trainer:
                         kls_u: List[float] = []
                         beta_u = beta_scheduler(update_run)
 
-                        for u in range(start, end):
-                            x_u = _ensure_BND(x_seq[u : u + 1])
-                            y_u = _ensure_BND(y_seq[u : u + 1])
+                        autocast_device = "cuda" if device == "cuda" else "cpu"
+                        with torch.amp.autocast(device_type=autocast_device, dtype=amp_dtype, enabled=use_amp):
+                            for u in range(start, end):
+                                x_u = x_seq[u : u + 1]
+                                y_u = y_seq[u : u + 1]
 
-                            loss_u, stats_u, h_curr = model.elbo_step(h_prev=h_prev, x_t=x_u, y_t=y_u, beta=beta_u, K=K_train)
+                                loss_u, stats_u, h_curr = model.elbo_step(h_prev=h_prev, x_t=x_u, y_t=y_u, beta=beta_u, K=K_train)
 
-                            losses_u.append(loss_u)
-                            nlls_u.append(float(stats_u.get("nll", 0.0)))
-                            kls_u.append(float(stats_u.get("kl", 0.0)))
+                                losses_u.append(loss_u)
+                                nlls_u.append(float(stats_u.get("nll", 0.0)))
+                                kls_u.append(float(stats_u.get("kl", 0.0)))
 
-                            # logs["nll"] += float(stats_u.get("nll", 0.0))
-                            # logs["kl"] += float(stats_u.get("kl", 0.0))
-                            # logs["loss"] += float(loss_u.item())
-
-                            h_prev = h_curr
+                                h_prev = h_curr
 
                         w = _weights_from_nlls(nlls_u, double=double)                  # [L]
                         loss = (w * torch.stack(losses_u, dim=0)).sum() # scalar
 
-                        logs["loss"] += float(loss.item())
-                        logs["nll"]  += float(np.mean(nlls_u) if nlls_u else 0.0)
-                        logs["kl"]   += float(np.mean(kls_u) if kls_u else 0.0)
-
-                        trace["step"].append(float(update_run))
-                        trace["loss"].append(float(loss.item()))
-                        trace["nll"].append(float(np.mean(nlls_u) if nlls_u else 0.0))
-                        trace["kl"].append(float(np.mean(kls_u) if kls_u else 0.0))
-                        trace["beta"].append(float(beta_u))
-
-                        upd_t0 = _now_sync(device) if enable_timing else None
-                        opt.zero_grad(set_to_none=True)
-                        loss.backward()
-                        if grad_clip > 0:
-                            nn.utils.clip_grad_norm_(list(model.parameters()), grad_clip)
-                        opt.step()
-                        if enable_timing:
-                            update_times_sec.append(_now_sync(device) - upd_t0)
-
-                        if (update_epoch % print_every == 0) or (end == T):
-                            print(
-                                f"[{cfg.config_stem}][{train_style}] ep={ep}/{cfg.epochs} t={end}/{T} upd={update_epoch} "
-                                f"loss={float(loss.item()):.4f} "
-                                f"nll={float(np.mean(nlls_u)) if nlls_u else float('nan'):.4f} "
-                                f"kl={float(np.mean(kls_u)) if kls_u else float('nan'):.4f}{_time_str()}"
-                            )
-
+                        # ---- gated log/trace/print (EXACT) ----
                         update_run += 1
                         update_epoch += 1
+
+                        do_trace = (update_run % stats_every == 0)
+                        do_print = (update_epoch % print_every == 0) or (end == T)
+
+                        if do_trace or do_print:
+                            loss_val = float(loss.detach().item())
+                            mean_nll = float(np.mean(nlls_u)) if nlls_u else float("nan")
+                            mean_kl  = float(np.mean(kls_u))  if kls_u else float("nan")
+
+                        if do_trace:
+                            _logs_add(logs, loss_val, mean_nll, mean_kl)
+                            _trace_append(trace, update_run, loss_val, mean_nll, mean_kl, float(beta_u))
+                            n_logs += 1
+
+                        if do_print:
+                            _print_update(train_style, ep, int(cfg.epochs), end, T, update_epoch, loss_val, mean_nll, mean_kl)
+                        # --------------------------------------
+
+                        upd_t0 = _now_sync(device) if enable_timing else None
+
+                        opt.zero_grad(set_to_none=True)
+                        _backward_step(loss)
+
+                        if enable_timing:
+                            update_times_sec.append(_now_sync(device) - upd_t0)
 
                 # -------------------------------------------------
                 # STYLE 2: CHUNK (TBPTT inside window; stride updates)
@@ -1441,15 +1575,13 @@ class Trainer:
                         x_t = x_seq[t : t + 1]
                         y_t = y_seq[t : t + 1]
 
-                        loss_t, stats_t, h = model.elbo_step(h, x_t, y_t, beta=beta_u, K=K_train)
+                        autocast_device = "cuda" if device == "cuda" else "cpu"
+                        with torch.amp.autocast(device_type=autocast_device, dtype=amp_dtype, enabled=use_amp):
+                            loss_t, stats_t, h = model.elbo_step(h, x_t, y_t, beta=beta_u, K=K_train)
 
                         losses_acc.append(loss_t)
                         nlls_acc.append(float(stats_t.get("nll", 0.0)))
                         kls_acc.append(float(stats_t.get("kl", 0.0)))
-
-                        # logs["nll"] += float(stats_t.get("nll", 0.0))
-                        # logs["kl"] += float(stats_t.get("kl", 0.0))
-                        # logs["loss"] += float(loss_t.item())
 
                         # stride update inside the chunk (but not at the window end)
                         do_window_end = ((t + 1) % W == 0) or (t == T - 1)
@@ -1458,32 +1590,34 @@ class Trainer:
                             w = _weights_from_nlls(nlls_acc, double=double)  # [L]
                             loss = (w * torch.stack(losses_acc, dim=0)).sum()
 
-                            logs["loss"] += float(loss.item())
-                            logs["nll"]  += float(np.mean(nlls_acc) if nlls_acc else 0.0)
-                            logs["kl"]   += float(np.mean(kls_acc) if kls_acc else 0.0)
+                            # ---- gated log/trace/print (CHUNK window end) ----
+                            update_run += 1
+                            update_epoch += 1
 
-                            trace["step"].append(float(update_run))
-                            trace["loss"].append(float(loss.item()))
-                            trace["nll"].append(float(np.mean(nlls_acc) if nlls_acc else 0.0))
-                            trace["kl"].append(float(np.mean(kls_acc) if kls_acc else 0.0))
-                            trace["beta"].append(float(beta_u))
+                            do_trace = (update_run % stats_every == 0)
+                            do_print = (update_epoch % print_every == 0) or ((t + 1) == T)  # t is local here
+
+                            if do_trace or do_print:
+                                loss_val = float(loss.detach().item())
+                                mean_nll = float(np.mean(nlls_acc)) if nlls_acc else float("nan")
+                                mean_kl  = float(np.mean(kls_acc))  if kls_acc else float("nan")
+
+                            if do_trace:
+                                _logs_add(logs, loss_val, mean_nll, mean_kl)
+                                _trace_append(trace, update_run, loss_val, mean_nll, mean_kl, float(beta_u))
+                                n_logs += 1
+
+                            if do_print:
+                                _print_update(train_style, ep, int(cfg.epochs), t + 1, T, update_epoch, loss_val, mean_nll, mean_kl)
+                            # -----------------------------------------------
 
                             upd_t0 = _now_sync(device) if enable_timing else None
+
                             opt.zero_grad(set_to_none=True)
-                            loss.backward()
-                            if grad_clip > 0:
-                                nn.utils.clip_grad_norm_(list(model.parameters()), grad_clip)
-                            opt.step()
+                            _backward_step(loss)
+
                             if enable_timing:
                                 update_times_sec.append(_now_sync(device) - upd_t0)
-
-                            if update_epoch % print_every == 0:
-                                print(
-                                    f"[{cfg.config_stem}][{train_style}] ep={ep}/{cfg.epochs} t={t+1}/{T} upd={update_epoch} "
-                                    f"loss={float(loss.item()):.4f} "
-                                    f"nll={float(np.mean(nlls_acc)) if nlls_acc else float('nan'):.4f} "
-                                    f"kl={float(np.mean(kls_acc)) if kls_acc else float('nan'):.4f}{_time_str()}"
-                                )
 
                             # TBPTT truncation point after every optimizer step
                             h = h.detach()
@@ -1493,8 +1627,6 @@ class Trainer:
 
                             weighter.reset()
 
-                            update_run += 1
-                            update_epoch += 1
                             beta_u = beta_scheduler(update_run)
 
                 # -------------------------------------------------
@@ -1513,8 +1645,8 @@ class Trainer:
                     # (loss tensors for replay are computed at window end; micro-step uses loss_t directly)
 
                     for t in range(T):
-                        x_t = _ensure_BND(x_seq[t : t + 1])
-                        y_t = _ensure_BND(y_seq[t : t + 1])
+                        x_t = x_seq[t : t + 1]
+                        y_t = y_seq[t : t + 1]
 
                         # store for window replay
                         buf_x.append(x_t)
@@ -1527,38 +1659,38 @@ class Trainer:
                         # ---- micro-step: short-horizon update at time t (stopgrad on h_{t-1}) ----
                         if do_micro:
                             beta_u = beta_scheduler(update_run)
-                            loss_t, stats_t, _ = model.elbo_step(h_det.detach(), x_t, y_t, beta=beta_u, K=K_train)
+                            autocast_device = "cuda" if device == "cuda" else "cpu"
+                            with torch.amp.autocast(device_type=autocast_device, dtype=amp_dtype, enabled=use_amp):
+                                loss_t, stats_t, _ = model.elbo_step(h_det.detach(), x_t, y_t, beta=beta_u, K=K_train)
 
-                            nll_t = float(stats_t.get("nll", 0.0))
-                            kl_t = float(stats_t.get("kl", 0.0))
-
-                            logs["nll"] += nll_t
-                            logs["kl"] += kl_t
-                            logs["loss"] += float(loss_t.item())
-
-                            trace["step"].append(float(update_run))
-                            trace["loss"].append(float(loss_t.item()))
-                            trace["nll"].append(nll_t)
-                            trace["kl"].append(kl_t)
-                            trace["beta"].append(float(beta_u))
-
-                            upd_t0 = _now_sync(device) if enable_timing else None
-                            opt.zero_grad(set_to_none=True)
-                            loss_t.backward()
-                            if grad_clip > 0:
-                                nn.utils.clip_grad_norm_(list(model.parameters()), grad_clip)
-                            opt.step()
-                            if enable_timing:
-                                update_times_sec.append(_now_sync(device) - upd_t0)
-
-                            if (update_epoch % print_every == 0):
-                                print(
-                                    f"[{cfg.config_stem}][{train_style} micro] ep={ep}/{cfg.epochs} t={t+1}/{T} upd={update_epoch} "
-                                    f"loss={float(loss_t.item()):.4f} nll={nll_t:.4f} kl={kl_t:.4f}{_time_str()}"
-                                )
-
+                            # ---- gated log/trace/print (APPROX micro) ----
                             update_run += 1
                             update_epoch += 1
+
+                            do_trace = (update_run % stats_every == 0)
+                            do_print = (update_epoch % print_every == 0) or ((t + 1) == T)
+
+                            if do_trace or do_print:
+                                loss_val = float(loss_t.detach().item())
+                                nll_t = float(stats_t.get("nll", 0.0))
+                                kl_t  = float(stats_t.get("kl", 0.0))
+
+                            if do_trace:
+                                _logs_add(logs, loss_val, nll_t, kl_t)
+                                _trace_append(trace, update_run, loss_val, nll_t, kl_t, float(beta_u))
+                                n_logs += 1
+
+                            if do_print:
+                                _print_update(f"{train_style} micro", ep, int(cfg.epochs), t + 1, T, update_epoch, loss_val, nll_t, kl_t)
+                            # ---------------------------------------------
+
+                            upd_t0 = _now_sync(device) if enable_timing else None
+
+                            opt.zero_grad(set_to_none=True)
+                            _backward_step(loss_t)
+
+                            if enable_timing:
+                                update_times_sec.append(_now_sync(device) - upd_t0)
 
                         # ---- advance detached filter state (no grad) under *current* params ----
                         with torch.no_grad():
@@ -1577,40 +1709,47 @@ class Trainer:
                             kls_u: List[float] = []
                             beta_u = beta_scheduler(update_run)
 
-                            for x_u, y_u in zip(buf_x, buf_y):
-                                loss_u, stats_u, h_prev = model.elbo_step(h_prev, x_u, y_u, beta=beta_u, K=K_train)
-                                losses_u.append(loss_u)
-                                nlls_u.append(float(stats_u.get("nll", 0.0)))
-                                kls_u.append(float(stats_u.get("kl", 0.0)))
+                            autocast_device = "cuda" if device == "cuda" else "cpu"
+                            with torch.amp.autocast(device_type=autocast_device, dtype=amp_dtype, enabled=use_amp):
+                                for x_u, y_u in zip(buf_x, buf_y):
+                                    loss_u, stats_u, h_prev = model.elbo_step(h_prev, x_u, y_u, beta=beta_u, K=K_train)
+                                    losses_u.append(loss_u)
+                                    nlls_u.append(float(stats_u.get("nll", 0.0)))
+                                    kls_u.append(float(stats_u.get("kl", 0.0)))
 
                             w = _weights_from_nlls(nlls_u, double=double)
                             loss = (w * torch.stack(losses_u, dim=0)).sum()
 
-                            logs["loss"] += float(loss.item())
-                            logs["nll"]  += float(np.mean(nlls_u) if nlls_u else 0.0)
-                            logs["kl"]   += float(np.mean(kls_u) if kls_u else 0.0)
+                            # ---- gated log/trace/print (APPROX tbptt window end) ----
 
-                            trace["step"].append(float(update_run))
-                            trace["loss"].append(float(loss.item()))
-                            trace["nll"].append(float(np.mean(nlls_u) if nlls_u else 0.0))
-                            trace["kl"].append(float(np.mean(kls_u) if kls_u else 0.0))
-                            trace["beta"].append(float(beta_u))
+                            update_run += 1
+                            update_epoch += 1
+                            do_trace = (update_run % stats_every == 0)
+                            # do_print = True  # usually TBPTT end is worth printing; or gate if you want
+                            # if you want gated instead:
+                            do_print = (update_epoch % print_every == 0) or ((t + 1) == T)
+
+                            if do_trace or do_print:
+                                loss_val = float(loss.detach().item())
+                                mean_nll = float(np.mean(nlls_u)) if nlls_u else float("nan")
+                                mean_kl  = float(np.mean(kls_u))  if kls_u else float("nan")
+
+                            if do_trace:
+                                _logs_add(logs, loss_val, mean_nll, mean_kl)
+                                _trace_append(trace, update_run, loss_val, mean_nll, mean_kl, float(beta_u))
+                                n_logs += 1
+
+                            if do_print:
+                                _print_update(f"{train_style} tbptt", ep, int(cfg.epochs), t + 1, T, update_epoch, loss_val, mean_nll, mean_kl)
+                            # --------------------------------------------------------
 
                             upd_t0 = _now_sync(device) if enable_timing else None
+                            
                             opt.zero_grad(set_to_none=True)
-                            loss.backward()
-                            if grad_clip > 0:
-                                nn.utils.clip_grad_norm_(list(model.parameters()), grad_clip)
-                            opt.step()
+                            _backward_step(loss)
+
                             if enable_timing:
                                 update_times_sec.append(_now_sync(device) - upd_t0)
-
-                            print(
-                                f"[{cfg.config_stem}][{train_style} tbptt] ep={ep}/{cfg.epochs} t={t+1}/{T} upd={update_epoch} "
-                                f"loss={float(loss.item()):.4f} "
-                                f"nll={float(np.mean(nlls_u)) if nlls_u else float('nan'):.4f} "
-                                f"kl={float(np.mean(kls_u)) if kls_u else float('nan'):.4f}{_time_str()}"
-                            )
 
                             # after window-end update, set filter state to the replay end-state (consistent w/ current params)
                             h_det = h_prev.detach()
@@ -1624,15 +1763,12 @@ class Trainer:
                             t0 = t + 1
                             weighter.reset()
 
-                            update_run += 1
-                            update_epoch += 1
-
                 if enable_timing:   
                     epoch_times_sec.append(_now_sync(device) - ep_t0)
 
                 # epoch summary
                 for k in logs:
-                    logs[k] /= max(1, update_epoch)
+                    logs[k] /= max(1, n_logs)
 
                 print(
                     f"[{model_name}][ep {ep}][{train_style}] Loss {logs['loss']:.4f} | "
@@ -1706,9 +1842,10 @@ if __name__ == "__main__":
     # model_list = ["LT_structured", "LT_unstructured", "VRNN", "DSSM", "MC-DO", "BBB", "DeepEns"] 
     # model_list = ["MC-DO", "DeepEns", "BBB"]
     model_list = ["LT_structured", "LT_unstructured", "VRNN", "DSSM"]
-    # model_list = ["LT_structured"]
+    model_list = ["LT_structured", "BBB"]
+    # model_list = ["DeepEns", "BBB"]
 
-    data_set = "synthetic_e1"
+    data_set = "jena_climate"
 
     if data_set == "jena_climate":
         config_path = Path("configs") / "jena_climate"
