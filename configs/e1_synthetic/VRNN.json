@@ -1,7 +1,0 @@
-{
-  "model_name": "VRNN",
-  "state_dim": 24,
-  "z_dim": 4,
-  "latent_dim": 10,
-  "hidden_dim": 16
-}

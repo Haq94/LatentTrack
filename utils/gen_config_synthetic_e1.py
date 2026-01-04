@@ -31,12 +31,12 @@ def make_common() -> Dict[str, Any]:
         },
         "train": {
             "T": 12000,             # 12000 samples
-            "epochs": 5,      # 15
+            "epochs": 5,      # 5
             "window_static": 256,      # 256
             "stride_static": 32,       # 32
             "window_state": 32,
             "stride_state": np.nan,    # Only applicable for "exact" or "approx", put nan as a placeholder for "chunk"
-            "seeds": [500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400],           # Note seeds must be seperated by atleast epochs for this data set since we get a ne realization every epoch 
+            "seeds": [1700, 1800, 2000, 2100, 2200, 2300, 2400],           # Note seeds must be seperated by atleast epochs for this data set since we get a ne realization every epoch 
             "lr": 3e-4,
             "grad_clip": 1.0,
 
@@ -70,11 +70,11 @@ def make_common() -> Dict[str, Any]:
             "enable_timing": True,
 
             # AMP optimization
-            "use_amp": False,
+            "use_amp": True,
             "amp_dtype": "bf16",        # bf16 or fp16        
 
             # Compile optimization
-            "use_compile": False,
+            "use_compile": True,
             "compile_mode": "reduce-overhead",       # "reduce-overhead" or "max-autotune"
             "compile_dynamic": True,
             "compile_fullgraph": False,

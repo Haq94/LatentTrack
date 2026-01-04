@@ -1244,6 +1244,7 @@ class Trainer:
                 model_path = save_folder.joinpath("model.pt")
 
                 cfg_dict = vars(cfg).copy()
+                cfg_dict["run_seed"] = seed
                 for k, v in list(cfg_dict.items()):
                     if isinstance(v, Path):
                         cfg_dict[k] = str(v)
@@ -1784,6 +1785,7 @@ class Trainer:
                 model_path = save_folder / "model.pt"
                 # Save the full resolved cfg (merged common + model config)
                 cfg_dict = vars(cfg).copy()
+                cfg_dict["run_seed"] = seed
                 # make sure JSON can serialize everything
                 for k, v in list(cfg_dict.items()):
                     if isinstance(v, Path):
@@ -1845,7 +1847,7 @@ if __name__ == "__main__":
     model_list = ["LT_structured", "BBB"]
     # model_list = ["DeepEns", "BBB"]
 
-    data_set = "jena_climate"
+    data_set = "synthetic_e1"
 
     if data_set == "jena_climate":
         config_path = Path("configs") / "jena_climate"

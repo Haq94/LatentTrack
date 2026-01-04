@@ -14,7 +14,7 @@ def synthetic_e1_exp(metric_path: Optional[str] = None):
     if metric_path is None:
         # 1) write configs
         cfg_dir = create_synthetic_e1_config_json(
-            out_dir="configs/e1_synthetic",
+            out_dir="configs/synthetic_e1",
         )
 
         # 2) train

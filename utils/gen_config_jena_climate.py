@@ -34,12 +34,12 @@ def make_common() -> Dict[str, Any]:
             "horizon": 6,
             "downsample": 6,
             "T": np.inf,             # Maximum number of samples used for training (only used for smoke test, set to np.inf)
-            "epochs": 6,        # 15
+            "epochs": 6,        # 6
             "window_static": 256,      # 256
             "stride_static": 32,       # 32
             "window_state": 256,
             "stride_state": np.nan, # Only applicable for "exact" or "approx", put nan as a placeholder for "chunk"
-            "seeds": [500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400],
+            "seeds": [1700, 1800, 2000, 2100, 2200, 2300, 2400],
             "lr": 1e-4,
             "grad_clip": 1.0,
 
@@ -73,11 +73,11 @@ def make_common() -> Dict[str, Any]:
             "enable_timing": True,
 
             # AMP optimization
-            "use_amp": False,
+            "use_amp": True,
             "amp_dtype": "bf16",        # bf16 or fp16 
 
             # Compile optimization
-            "use_compile": False,
+            "use_compile": True,
             "compile_mode": "reduce-overhead",       # "reduce-overhead" or "max-autotune"
             "compile_dynamic": True,
             "compile_fullgraph": False,
