@@ -1844,10 +1844,10 @@ if __name__ == "__main__":
     # model_list = ["LT_structured", "LT_unstructured", "VRNN", "DSSM", "MC-DO", "BBB", "DeepEns"] 
     # model_list = ["MC-DO", "DeepEns", "BBB"]
     model_list = ["LT_structured", "LT_unstructured", "VRNN", "DSSM"]
-    model_list = ["LT_structured", "BBB"]
+    model_list = ["LT_structured", "LT_unstructured"]
     # model_list = ["DeepEns", "BBB"]
 
-    data_set = "synthetic_e1"
+    data_set = "jena_climate"
 
     if data_set == "jena_climate":
         config_path = Path("configs") / "jena_climate"

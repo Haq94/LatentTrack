@@ -31,20 +31,20 @@ def make_common() -> Dict[str, Any]:
         },
         "train": {
             "T": 12000,             # 12000 samples
-            "epochs": 5,      # 5
-            "window_static": 256,      # 256
-            "stride_static": 32,       # 32
-            "window_state": 32,
+            "epochs": 6,      # 5
+            "window_static": 64,      # 256
+            "stride_static": 64,       # 32
+            "window_state": 64,        # 32
             "stride_state": np.nan,    # Only applicable for "exact" or "approx", put nan as a placeholder for "chunk"
-            "seeds": [1700, 1800, 2000, 2100, 2200, 2300, 2400],           # Note seeds must be seperated by atleast epochs for this data set since we get a ne realization every epoch 
+            "seeds": [1,2,3],           # Note seeds must be seperated by atleast epochs for this data set since we get a ne realization every epoch 
             "lr": 3e-4,
             "grad_clip": 1.0,
 
             # Beta scheduler
             "beta_scheduler": "linear",
             "beta_max": 1.0,
-            "beta_warmup_update_static": 1125,       # About 3 epochs for stride_static = 32
-            "beta_warmup_update_state": 1125,        # About 3 epochs for "chunk" and window_state = 32
+            "beta_warmup_update_static": 280,       # 1125 (about 3 epochs for stride_static = 32)
+            "beta_warmup_update_state": 280,        # 1125 (about 3 epochs for "chunk" and window_state = 32)
             "beta_sigmoid_k": 10,
             "beta_min": 0.0,
 
@@ -70,11 +70,11 @@ def make_common() -> Dict[str, Any]:
             "enable_timing": True,
 
             # AMP optimization
-            "use_amp": True,
+            "use_amp": False,
             "amp_dtype": "bf16",        # bf16 or fp16        
 
             # Compile optimization
-            "use_compile": True,
+            "use_compile": False,
             "compile_mode": "reduce-overhead",       # "reduce-overhead" or "max-autotune"
             "compile_dynamic": True,
             "compile_fullgraph": False,
