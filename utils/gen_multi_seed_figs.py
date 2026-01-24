@@ -18,7 +18,7 @@ from utils.metrics_loader import MetricsLoader, RunRecord
 # =========================
 # STYLE
 # =========================
-FIG_DPI = 150
+FIG_DPI = 300
 TITLE_FONTSIZE = 12
 LABEL_FONTSIZE = 11
 TICK_FONTSIZE = 9
@@ -237,6 +237,29 @@ class AggConfig:
     # whether to call single-seed plotter on representative seed
     run_single_seed_plots: bool = False
 
+    # =========================
+    # Seed-stability plots (Option A/B)
+    # =========================
+    make_seed_stability_plots: bool = True
+
+    # Prefer series-based "catastrophic" statistic if available (max over time)
+    seed_stability_series_key: str = "series__nll_pt"  # preferred
+    seed_stability_fallback_scalar_key: str = "nll_set"  # fallback if series missing
+
+    # How to reduce a series into one seed-level number
+    # "max" is best for catastrophic spikes; "q" uses a high quantile like 0.999
+    seed_stability_reduce: str = "max"   # {"max","q"}
+    seed_stability_q: float = 0.999
+
+    # Option A: CCDF (survival curve) settings
+    ccdf_num_thresholds: int = 180
+    ccdf_clip_min: float = 1e-12  # avoid log(0)
+    ccdf_use_loglog: bool = True
+
+    # Option B: failure threshold for rate + severity (if None uses failure_nll_threshold)
+    seed_failure_threshold: Optional[float] = None
+
+
 
 def list_seed_dirs(main_path: Path) -> List[Path]:
     return sorted([p for p in main_path.iterdir() if p.is_dir() and p.name.startswith("seed_")])
@@ -436,6 +459,368 @@ def _save_or_show(fig: plt.Figure, cfg: AggConfig, fname_stem: str) -> None:
     else:
         plt.show()
     plt.close(fig)
+
+def _finite_1d(a: Any) -> np.ndarray:
+    x = np.asarray(a)
+    x = x.reshape(-1)
+    x = x[np.isfinite(x)]
+    return x.astype(np.float64, copy=False)
+
+
+def _seed_stat_from_run(
+    r: RunRecord,
+    *,
+    series_key: str,
+    fallback_scalar_key: str,
+    reduce: str = "max",
+    q: float = 0.999,
+) -> Optional[float]:
+    """
+    Returns one seed-level scalar per run, intended to capture catastrophic behavior.
+
+    Preference:
+      1) r.test[series_key] (e.g., series__nll_pt) reduced over time (max or high-quantile)
+      2) fallback scalar r.test[fallback_scalar_key] (e.g., nll_set)
+    """
+    # --- try series ---
+    series = r.test.get(series_key, None)
+    if series is not None:
+        x = _finite_1d(series)
+        if x.size > 0:
+            reduce = str(reduce).lower().strip()
+            if reduce == "max":
+                return float(np.max(x))
+            if reduce in ("q", "quantile", "percentile"):
+                qq = float(q)
+                qq = min(max(qq, 0.0), 1.0)
+                return float(np.quantile(x, qq))
+            # default fallback
+            return float(np.max(x))
+
+    # --- fallback scalar ---
+    v = _finite_float(r.test.get(fallback_scalar_key, None))
+    if v is not None:
+        return float(v)
+
+    # also try nll_pt if asked fallback is missing
+    v2 = _finite_float(r.test.get("nll_pt", None))
+    if v2 is not None:
+        return float(v2)
+
+    return None
+
+
+def _collect_seed_level_metric_by_model(
+    seed_dirs: List[Path],
+    cfg: AggConfig,
+) -> Dict[str, np.ndarray]:
+    """
+    Collects one scalar per (seed, model): catastrophic seed-level NLL stat.
+    Uses the *best run per model* within each seed (same selection logic as tables).
+    """
+    vals_by_model: Dict[str, List[float]] = {}
+
+    for sd in seed_dirs:
+        runs = load_seed(sd)
+        if not runs:
+            continue
+
+        best = pick_best_by_model(
+            runs,
+            primary=cfg.primary_pick_metric,
+            secondary="nll_pt" if cfg.primary_pick_metric != "nll_pt" else "nll_set",
+            fallback="mse",
+            max_reasonable=cfg.max_reasonable,
+        )
+
+        for model, rr in best.items():
+            model = str(model)
+            s = _seed_stat_from_run(
+                rr,
+                series_key=cfg.seed_stability_series_key,
+                fallback_scalar_key=cfg.seed_stability_fallback_scalar_key,
+                reduce=cfg.seed_stability_reduce,
+                q=cfg.seed_stability_q,
+            )
+            if s is None or not np.isfinite(s):
+                continue
+            vals_by_model.setdefault(model, []).append(float(s))
+
+    out: Dict[str, np.ndarray] = {}
+    for m, arr in vals_by_model.items():
+        a = np.asarray(arr, dtype=np.float64)
+        a = a[np.isfinite(a)]
+        out[m] = a
+
+    return out
+
+
+def plot_ccdf_seed_stability(
+    seed_metric_by_model: Dict[str, np.ndarray],
+    cfg: AggConfig,
+    *,
+    fname_stem: str = "seed_ccdf",
+) -> None:
+    """
+    CCDF / survival curve:
+        y(τ) = P(X > τ)
+    where X is a seed-level statistic computed from a per-time series
+    (e.g., max_t NLL_point(t)).
+    """
+
+    # --- inline "pretty" labels (NO $ anywhere here) ---
+    series_labels = {
+        "series__nll_pt": r"\mathrm{NLL}_{\mathrm{point}}(t)",
+        "series__nll_set": r"\mathrm{NLL}(t)",
+        "series__mse": r"\mathrm{MSE}(t)",
+    }
+
+    # --- build math fragment for X (NO $ here) ---
+    base = series_labels.get(
+        cfg.seed_stability_series_key,
+        rf"\mathrm{{{cfg.seed_stability_series_key}}}(t)",
+    )
+
+    red = str(cfg.seed_stability_reduce).lower().strip()
+    if red == "max":
+        stat_label = rf"\max_t\, {base}"
+    elif red in ("q", "quantile", "percentile"):
+        qq = float(cfg.seed_stability_q)
+        qq = min(max(qq, 0.0), 1.0)
+        stat_label = rf"Q_{{{int(round(100 * qq))}\%}}\!\left({base}\right)"
+    else:
+        stat_label = rf"\max_t\, {base}"
+
+    # --- models & data range ---
+    models = _sorted_models(list(seed_metric_by_model.keys()))
+    if not models:
+        return
+
+    allx_list = [seed_metric_by_model[m] for m in models if seed_metric_by_model[m].size > 0]
+    if not allx_list:
+        return
+
+    allx = np.concatenate(allx_list, axis=0)
+    allx = allx[np.isfinite(allx)]
+    if allx.size < 5:
+        return
+
+    xmin = float(np.min(allx))
+    xmax = float(np.max(allx))
+    if not np.isfinite(xmin) or not np.isfinite(xmax):
+        return
+
+    # --- thresholds τ ---
+    clip_min = float(cfg.ccdf_clip_min)
+    if cfg.ccdf_use_loglog:
+        xmin = max(xmin, clip_min)
+        xmax = max(xmax, xmin * 1.0001)
+        taus = np.logspace(
+            np.log10(xmin),
+            np.log10(xmax),
+            int(cfg.ccdf_num_thresholds),
+        )
+    else:
+        taus = np.linspace(xmin, xmax, int(cfg.ccdf_num_thresholds))
+
+    # --- plot ---
+    fig = plt.figure(figsize=(7.6, 4.8))
+    ax = fig.gca()
+
+    for m in models:
+        x = seed_metric_by_model[m]
+        x = x[np.isfinite(x)]
+        if x.size == 0:
+            continue
+
+        surv = np.array([np.mean(x > t) for t in taus], dtype=np.float64)
+        ax.step(
+            taus,
+            surv,
+            where="post",
+            linewidth=2.0,
+            color=_get_model_color(m),
+            label=m,
+        )
+
+    ax.grid(alpha=GRID_ALPHA)
+
+    # --- labels (ONLY place where $ is allowed) ---
+    ax.set_xlabel(r"$\tau$")
+    ax.set_ylabel(rf"$P\!\left({stat_label} > \tau\right)$")
+
+    if cfg.ccdf_use_loglog:
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_ylim(bottom=1e-3)
+
+    if cfg.show_titles:
+        ax.set_title("Seed stability (CCDF)")
+
+    ax.legend(loc="best", ncol=2)
+    fig.tight_layout()
+    _save_or_show(fig, cfg, fname_stem=fname_stem)
+
+
+
+
+def plot_failure_rate_and_severity(
+    seed_metric_by_model: Dict[str, np.ndarray],
+    cfg: AggConfig,
+    *,
+    fname_stem: str = "seed_failure_rate_severity",
+    threshold: Optional[float] = None,
+    ylabel_metric: Optional[str] = None,
+) -> None:
+    """
+    Generates TWO SEPARATE plots (saved independently):
+
+      1) Failure rate:     P(X > thr)
+      2) Failure severity: median(X | X > thr) with q75 whisker
+    """
+
+    # --- math-safe labels ---
+    series_labels = {
+        "series__nll_pt": r"\mathrm{NLL}_{\mathrm{point}}(t)",
+        "series__nll_set": r"\mathrm{NLL}(t)",
+        "series__mse": r"\mathrm{MSE}(t)",
+    }
+
+    base = series_labels.get(
+        cfg.seed_stability_series_key,
+        rf"\mathrm{{{cfg.seed_stability_series_key}}}(t)",
+    )
+
+    red = str(cfg.seed_stability_reduce).lower().strip()
+    if red == "max":
+        stat_label = rf"\max_t\, {base}"
+    elif red in ("q", "quantile", "percentile"):
+        qq = float(cfg.seed_stability_q)
+        qq = min(max(qq, 0.0), 1.0)
+        stat_label = rf"Q_{{{int(round(100 * qq))}\%}}\!\left({base}\right)"
+    else:
+        stat_label = rf"\max_t\, {base}"
+
+    # threshold
+    thr = float(threshold) if threshold is not None else (
+        float(cfg.seed_failure_threshold)
+        if cfg.seed_failure_threshold is not None
+        else float(cfg.failure_nll_threshold)
+    )
+
+    if thr > 0 and np.isfinite(thr):
+        exp = int(np.floor(np.log10(thr)))
+        mant = thr / (10 ** exp)
+        thr_txt = rf"{mant:.1f}\times 10^{{{exp}}}"
+    else:
+        thr_txt = rf"{thr}"
+
+    models = _sorted_models(list(seed_metric_by_model.keys()))
+    if not models:
+        return
+
+    fail_rates, sev_med, sev_q75, ns, nfail = [], [], [], [], []
+
+    for m in models:
+        x = seed_metric_by_model[m]
+        x = x[np.isfinite(x)]
+        n = x.size
+        ns.append(n)
+
+        if n == 0:
+            fail_rates.append(np.nan)
+            sev_med.append(np.nan)
+            sev_q75.append(np.nan)
+            nfail.append(0)
+            continue
+
+        failed = x > thr
+        nf = int(np.sum(failed))
+        nfail.append(nf)
+        fail_rates.append(nf / n)
+
+        if nf > 0:
+            xf = x[failed]
+            sev_med.append(float(np.median(xf)))
+            sev_q75.append(float(np.percentile(xf, 75)))
+        else:
+            sev_med.append(np.nan)
+            sev_q75.append(np.nan)
+
+    xs = np.arange(len(models))
+    colors = [_get_model_color(m) for m in models]
+
+    # ============================================================
+    # PLOT 1: FAILURE RATE
+    # ============================================================
+    fig1, ax1 = plt.subplots(figsize=(6.6, 4.4))
+
+    ax1.bar(xs, fail_rates, color=colors, alpha=0.85)
+    ax1.set_ylim(0.0, 1.0)
+    ax1.set_ylabel(rf"$P\!\left({stat_label} > {thr_txt}\right)$")
+    ax1.grid(axis="y", alpha=GRID_ALPHA)
+    ax1.set_xticks(xs)
+    ax1.set_xticklabels(models, rotation=30, ha="right")
+
+    for i, (fr, nf, n) in enumerate(zip(fail_rates, nfail, ns)):
+        if np.isfinite(fr):
+            ax1.text(i, min(fr + 0.03, 0.98), f"{nf}/{n}", ha="center", fontsize=8)
+
+    if cfg.show_titles:
+        ax1.set_title("Failure rate")
+
+    fig1.tight_layout()
+    _save_or_show(fig1, cfg, fname_stem=f"{fname_stem}_rate")
+
+    # ============================================================
+    # PLOT 2: FAILURE SEVERITY (CONDITIONAL) — FIXED MARGINS
+    # ============================================================
+
+    # only keep models with at least one failure
+    keep = [
+        i for i, (m, nf) in enumerate(zip(sev_med, nfail))
+        if np.isfinite(m) and nf > 0
+    ]
+    if not keep:
+        return
+
+    xs_k = np.arange(len(keep))
+    models_k = [models[i] for i in keep]
+    colors_k = [colors[i] for i in keep]
+    sev_med_k = np.array([sev_med[i] for i in keep], dtype=np.float64)
+    sev_q75_k = np.array([sev_q75[i] for i in keep], dtype=np.float64)
+
+    fig2, ax2 = plt.subplots(figsize=(7.2, 4.4))
+
+    ax2.scatter(xs_k, sev_med_k, s=140, color=colors_k, zorder=3)
+
+    for i, (m, q75) in enumerate(zip(sev_med_k, sev_q75_k)):
+        if np.isfinite(q75) and q75 > m:
+            ax2.plot([i, i], [m, q75], color=colors_k[i], linewidth=3.0, alpha=0.85, zorder=2)
+
+    ax2.set_yscale("log")
+    ax2.grid(axis="y", alpha=GRID_ALPHA)
+
+    ax2.set_xticks(xs_k)
+    ax2.set_xticklabels(models_k, rotation=20, ha="right")
+
+    # keep label EXACT but give it room
+    ax2.set_ylabel(
+        r"$\mathrm{median}\!\left(\max_t\,\mathrm{NLL}_{\mathrm{point}}(t)\right)$"
+        "\n"
+        rf"$\mid\;\max_t\,\mathrm{{NLL}}_{{\mathrm{{point}}}}(t) > {thr_txt}$",
+        fontsize=10,
+        labelpad=10,
+    )
+
+    if cfg.show_titles:
+        ax2.set_title("Failure severity (conditional)")
+
+    # IMPORTANT: explicit margins (this fixes your screenshot)
+    fig2.subplots_adjust(left=0.22, right=0.98, bottom=0.22, top=0.92)
+
+    _save_or_show(fig2, cfg, fname_stem=f"{fname_stem}_severity")
+
 
 
 # =========================
@@ -915,6 +1300,30 @@ def gen_multi_seed_report(cfg: AggConfig) -> Dict[str, Any]:
     # ===== plots =====
     models = _sorted_models(sorted(set(str(r["model"]) for r in per_seed_rows)))
 
+    # ===== Option A/B: seed stability plots =====
+    if cfg.make_seed_stability_plots:
+        seed_metric_by_model = _collect_seed_level_metric_by_model(seed_dirs, cfg)
+
+        # Option A: CCDF / survival curve
+        plot_ccdf_seed_stability(
+            seed_metric_by_model,
+            cfg,
+            fname_stem=f"seed_ccdf_{cfg.seed_stability_series_key}_{cfg.seed_stability_reduce}",
+        )
+
+        # Option B: failure rate + conditional severity
+        thr = cfg.seed_failure_threshold if cfg.seed_failure_threshold is not None else cfg.failure_nll_threshold
+        plot_failure_rate_and_severity(
+            seed_metric_by_model,
+            cfg,
+            fname_stem=f"seed_failure_rate_severity_thr_{float(thr):.0e}",
+            threshold=float(thr),
+            ylabel_metric=(
+                f"{cfg.seed_stability_series_key} "
+                f"({cfg.seed_stability_reduce})"
+            ),  # accepted & safely ignored
+        )
+
     if cfg.make_global_plots:
         for k in cfg.scalar_keys:
             boxplot_metric(raw_np, k, cfg)
@@ -976,7 +1385,6 @@ if __name__ == "__main__":
     # USER INPUTS (edit these)
     # -----------------------
 
-    run = "synthetic_e1_opt"
     run = "jena_climate_opt"
 
     if run == "jena_climate_opt":
@@ -990,7 +1398,7 @@ if __name__ == "__main__":
     else:
         raise ValueError(f"Unknown run='{run}'")
 
-    OUT_DIR = MAIN_PATH / "_multi_seed_report"
+    OUT_DIR = MAIN_PATH / "_multi_seed_report_lt_structured"
 
     cfg = AggConfig(
         main_path=MAIN_PATH,
@@ -999,15 +1407,15 @@ if __name__ == "__main__":
         primary_pick_metric="nll_set",
         max_reasonable=1e12,
 
-        rep_model="LT-Structured",
+        rep_model="LT-Unstructured",
         rep_metric="nll_set",
 
         trimmed_mean_pct=5.0,
 
         # ---- plotting options ----
         show_titles=False,                 # <- turn off titles (paper-ready)
-        make_global_plots=True,            # boxplots + global scatter + conditional
-        make_single_model_plots=True,      # per-model diagnostics across seeds
+        make_global_plots=False,            # boxplots + global scatter + conditional
+        make_single_model_plots=False,      # per-model diagnostics across seeds
 
         # ---- Option 1 ----
         make_conditional_nll_plots=True,
@@ -1024,7 +1432,7 @@ if __name__ == "__main__":
         # ---- saving options ----
         save_plots=True,
         save_formats=("png", "pdf"),
-        save_dpi=250,
+        save_dpi=FIG_DPI,
 
         # optional: call single-seed plotter on the representative seed
         run_single_seed_plots=False,
