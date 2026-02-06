@@ -4,7 +4,7 @@
   "enc_dim": 11,
   "state_dim": 64,
   "pred_hidden": 10,
-  "z_dim": 16,
+  "z_dim": 8,
   "lt_head_only": false,
-  "hyper_hidden_dim": 30
+  "hyper_hidden_dim": 15
 }

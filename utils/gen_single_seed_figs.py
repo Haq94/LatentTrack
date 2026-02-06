@@ -111,8 +111,8 @@ AXIS_LABELS = {
 # Paper-ready ylabels for common series keys
 METRIC_YLABELS: Dict[str, str] = {
     "series__mse_pt": r"$\mathrm{MSE}$",
-    "series__nll_pt": r"$\mathrm{NLL}_{\mathrm{point}}$",
-    "series__nll_set": r"$\mathrm{NLL}_{\mathrm{set}}$",
+    "series__nll_pt": r"$\mathrm{NLL}$",
+    "series__nll_set": r"$\mathrm{NLL}$",
     "series__var_tot": r"$\sigma_{\mathrm{Total}}^2$",
     "series__var_epi": r"$\sigma_{\mathrm{Epistemic}}^2$",
     "series__var_ale": r"$\sigma_{\mathrm{Aleatoric}}^2$",
@@ -1563,7 +1563,8 @@ def overlay_metric_vs_t(
     series_for_ylim: List[np.ndarray] = []
 
     #TODO DELETE THIS
-    idx = [0, 2, 3]; models = [models[n] for n in idx]
+    # idx = [0, 2, 3]; models = [models[n] for n in idx]
+    # models = []
 
     for model in models:
         r = best_by_model[model]
@@ -1722,7 +1723,8 @@ def overlay_mean_with_truth_if_Nt1(
     series_for_ylim: List[np.ndarray] = []
 
     #TODO DELETE THIS
-    idx = [0, 2, 3]; models = [models[n] for n in idx]
+    # idx = [0, 2, 3]; models = [models[n] for n in idx]
+    # models = []
 
     for model in models:
         r = best_by_model[model]
@@ -1747,6 +1749,7 @@ def overlay_mean_with_truth_if_Nt1(
         series_for_ylim.append(yy)
         any_plotted = True
 
+    # TODO: Uncomment
     if not any_plotted:
         plt.close()
         print("[skip mean overlay] nothing to plot")
@@ -1764,7 +1767,9 @@ def overlay_mean_with_truth_if_Nt1(
     if show_titles:
         plt.title(_maybe_title(f"{seed_name}: mean vs t (with truth)", show_titles))
     plt.xlabel(AXIS_LABELS["t"])
+    # TODO: Uncomment this
     _set_ylabel_pretty(AXIS_LABELS["mean"], horizontal=horizontal_ylabel)
+    # _set_ylabel_pretty(r"y_{t}", horizontal=horizontal_ylabel)
     plt.grid(alpha=GRID_ALPHA)
     plt.legend(loc="best")
     plt.tight_layout()
@@ -1984,7 +1989,8 @@ def overlay_scatter_mse_vs_var(
     any_plotted = False
 
     #TODO DELETE THIS
-    idx = [0, 2, 3]; models = [models[n] for n in idx]
+    # idx = [0, 2, 3]; models = [models[n] for n in idx]
+    # models = []
 
     for model in models:
         r = best_by_model[model]
@@ -2763,21 +2769,21 @@ if __name__ == "__main__":
 
     if structured:
         if run == "jena_climate_opt":
-            seed_dir = r"C:\Users\ohaq\OneDrive - RTX\Documents\LatentTrack\results\jena_climate_opt\seed_2300"
+            seed_dir = r"results\jena_climate_opt\seed_2300"
         elif run == "jena_climate_no_opt":
-            seed_dir = r"C:\Users\ohaq\OneDrive - RTX\Documents\LatentTrack\results\jena_climate_no_opt\seed_700"
+            seed_dir = r"results\jena_climate_no_opt\seed_700"
         elif run == "synthetic_e1_opt":
-            seed_dir = r"C:\Users\ohaq\OneDrive - RTX\Documents\LatentTrack\results\synthetic_e1_opt\seed_1600"
+            seed_dir = r"results\synthetic_e1_opt\seed_1600"
         elif run == "synthetic_e1_no_opt":
-            seed_dir = r"C:\Users\ohaq\OneDrive - RTX\Documents\LatentTrack\results\synthetic_e1_no_opt\seed_1100"
+            seed_dir = r"results\synthetic_e1_no_opt\seed_1100"
         else:
             raise ValueError(f"Unknown run='{run}'")
     else:
-        seed_dir = r"C:\Users\ohaq\OneDrive - RTX\Documents\LatentTrack\results\jena_climate_opt\seed_300"
+        seed_dir = r"results\jena_climate_opt\seed_300"
 
     save = True
     out_dir = None              # or r"...\_figs"
-    use_db = False              # dB scale for MSE / variance
+    use_db = True              # dB scale for MSE / variance
     take_dy = 0
     pick_model = None           # e.g. "LT-Structured"
     primary_pick_metric = "nll_set"
@@ -2789,8 +2795,8 @@ if __name__ == "__main__":
     # -----------------------------
     # ROBUST VISUALIZATION CONTROLS
     # -----------------------------
-    robust_ylim = True
-    robust_pct = (0.5, 99.5)    # percentile clipping
+    robust_ylim = False
+    robust_pct = (0.0, 99.5)    # percentile clipping (change bottom bound to 0.5 for dB)
     pin_outliers = True        # annotate clipped points
     horizontal_ylabel = True    # paper-style y-labels
 
@@ -2803,6 +2809,10 @@ if __name__ == "__main__":
 
     t_start = None
     t_stop = None
+    max_points = 50_000           # decimate inside the window for nicer lines
+
+    t_start = 8150
+    t_stop = 8250
     max_points = 50_000           # decimate inside the window for nicer lines
 
     # -----------------------------

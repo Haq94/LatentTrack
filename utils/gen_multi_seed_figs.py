@@ -51,7 +51,7 @@ MODEL_ALIASES: Dict[str, str] = {
 # Nice paper labels
 METRIC_LABELS: Dict[str, str] = {
     "mse": r"$\mathrm{MSE}$",
-    "nll_pt": r"$\mathrm{NLL}_{\mathrm{point}}$",
+    "nll_pt": r"$\mathrm{NLL}$",
     "nll_set": r"$\mathrm{NLL}$",
     "cov1": r"$\mathrm{Cov}_{1\sigma}$",
     "cov2": r"$\mathrm{Cov}_{2\sigma}$",
@@ -391,6 +391,258 @@ def aggregate_by_model(
     agg_rows.sort(key=_sort_key)
     return agg_rows, raw_np
 
+# =========================
+# TEMPORAL (PER-SEED) ROBUST AGGREGATION
+# =========================
+
+def _series_key_from_metric(metric: str) -> str:
+    """
+    Convention helper:
+      metric="nll_set" -> "series__nll_set"
+      metric="mse"     -> "series__mse"
+    """
+    metric = str(metric).strip()
+    if metric.startswith("series__"):
+        return metric
+    return f"series__{metric}"
+
+
+def _temporal_reduce_series(x: Any) -> Optional[Dict[str, float]]:
+    """
+    Reduce a temporal array into robust scalar summaries.
+    Returns: dict with median, q25, q75, iqr, mean, std (all finite-only).
+    """
+    if x is None:
+        return None
+    a = np.asarray(x, dtype=np.float64).reshape(-1)
+    a = a[np.isfinite(a)]
+    if a.size == 0:
+        return None
+
+    q25 = float(np.percentile(a, 25))
+    q50 = float(np.percentile(a, 50))
+    q75 = float(np.percentile(a, 75))
+    return {
+        "mean": float(np.mean(a)),
+        "std": float(np.std(a)),
+        "q25": q25,
+        "median": q50,
+        "q75": q75,
+        "iqr": float(q75 - q25),
+    }
+
+
+def build_per_seed_temporal_rows(
+    seed_dirs: List[Path],
+    cfg: AggConfig,
+    *,
+    temporal_metrics: Tuple[str, ...] = ("nll_set", "mse"),
+    # If series is missing, fall back to scalar (e.g., r.test["nll_set"])
+    allow_scalar_fallback: bool = True,
+) -> List[Dict[str, Any]]:
+    """
+    Produces one row per (seed, model) where each metric is reduced over *time* first
+    (median/IQR/etc), i.e. robust within-seed aggregation.
+
+    Output keys per metric:
+      <metric>__median, <metric>__iqr, <metric>__q25, <metric>__q75, <metric>__mean, <metric>__std
+    """
+    rows: List[Dict[str, Any]] = []
+
+    for sd in seed_dirs:
+        seed = seed_from_seed_dir(sd)
+        runs = load_seed(sd)
+        if not runs:
+            continue
+
+        # pick best run per model within seed (consistent with your existing tables)
+        best = pick_best_by_model(
+            runs,
+            primary=cfg.primary_pick_metric,
+            secondary="nll_pt" if cfg.primary_pick_metric != "nll_pt" else "nll_set",
+            fallback="mse",
+            max_reasonable=cfg.max_reasonable,
+        )
+
+        for model, r in best.items():
+            d: Dict[str, Any] = {
+                "seed": seed,
+                "seed_dir": str(sd),
+                "model": str(model),
+                "run_dir": str(r.run_dir),
+            }
+
+            for metric in temporal_metrics:
+                series_key = _series_key_from_metric(metric)
+                series = r.test.get(series_key, None)
+
+                stats = _temporal_reduce_series(series)
+
+                # Fallback: if there is no series array, reduce the scalar as a degenerate "series"
+                # (not ideal, but keeps table complete).
+                if stats is None and allow_scalar_fallback:
+                    v = _finite_float(r.test.get(metric, None))
+                    if v is not None:
+                        stats = {
+                            "mean": float(v),
+                            "std": 0.0,
+                            "q25": float(v),
+                            "median": float(v),
+                            "q75": float(v),
+                            "iqr": 0.0,
+                        }
+
+                # store
+                if stats is None:
+                    d[f"{metric}__mean"] = None
+                    d[f"{metric}__std"] = None
+                    d[f"{metric}__q25"] = None
+                    d[f"{metric}__median"] = None
+                    d[f"{metric}__q75"] = None
+                    d[f"{metric}__iqr"] = None
+                else:
+                    d[f"{metric}__mean"] = stats["mean"]
+                    d[f"{metric}__std"] = stats["std"]
+                    d[f"{metric}__q25"] = stats["q25"]
+                    d[f"{metric}__median"] = stats["median"]
+                    d[f"{metric}__q75"] = stats["q75"]
+                    d[f"{metric}__iqr"] = stats["iqr"]
+
+            rows.append(d)
+
+    return rows
+
+
+def aggregate_temporal_seed_table(
+    per_seed_temporal_rows: List[Dict[str, Any]],
+    *,
+    metrics: Tuple[str, ...] = ("nll_set", "mse"),
+    win_rate_metric: str = "nll_set",
+) -> List[Dict[str, Any]]:
+    """
+    Aggregates the per-(seed,model) temporal summaries into per-model seed-level stats.
+
+    For each model, we compute statistics *across seeds* of:
+      - seed-median (median across time within each seed)
+      - seed-IQR    (IQR across time within each seed)
+
+    Output per model includes:
+      - win_rate (fraction of seeds where model has best (lowest) win_rate_metric__median)
+      - for each metric: median_of_seed_medians, iqr_of_seed_medians, q25/q50/q75, mean, var
+      - for each metric: median_of_seed_iqrs, iqr_of_seed_iqrs, q25/q50/q75, mean, var
+    """
+    # collect models and seeds
+    models = _sorted_models(sorted(set(str(r["model"]) for r in per_seed_temporal_rows)))
+    seeds = sorted(set(int(r["seed"]) for r in per_seed_temporal_rows if r.get("seed") is not None))
+
+    # win counts by "best seed-median" of chosen metric
+    win_count = {m: 0 for m in models}
+    key_win = f"{win_rate_metric}__median"
+
+    for s in seeds:
+        cand: List[Tuple[str, float]] = []
+        for r in per_seed_temporal_rows:
+            if r.get("seed") != s:
+                continue
+            m = str(r["model"])
+            v = r.get(key_win, None)
+            if v is None:
+                continue
+            v = _finite_float(v)
+            if v is None:
+                continue
+            cand.append((m, float(v)))
+        if not cand:
+            continue
+        m_best, _ = min(cand, key=lambda t: t[1])
+        if m_best in win_count:
+            win_count[m_best] += 1
+
+    # helper: compute summary stats across seeds
+    def _seed_stats(x: np.ndarray) -> Dict[str, float]:
+        x = x[np.isfinite(x)]
+        if x.size == 0:
+            return {
+                "mean": float("nan"),
+                "var": float("nan"),
+                "median": float("nan"),
+                "iqr": float("nan"),
+                "q25": float("nan"),
+                "q50": float("nan"),
+                "q75": float("nan"),
+                "n": 0,
+            }
+        q25 = float(np.percentile(x, 25))
+        q50 = float(np.percentile(x, 50))
+        q75 = float(np.percentile(x, 75))
+        return {
+            "mean": float(np.mean(x)),
+            "var": float(np.var(x)),
+            "median": q50,
+            "iqr": float(q75 - q25),
+            "q25": q25,
+            "q50": q50,
+            "q75": q75,
+            "n": int(x.size),
+        }
+
+    # aggregate per model
+    out_rows: List[Dict[str, Any]] = []
+    denom = max(1, len(seeds))
+
+    for m in models:
+        row: Dict[str, Any] = {"model": m}
+        row["n_seeds"] = 0
+        row["win_count"] = int(win_count.get(m, 0))
+        row["win_rate"] = float(win_count.get(m, 0) / denom)
+
+        # per metric: stats for seed-median and seed-iqr
+        for metric in metrics:
+            med_list: List[float] = []
+            iqr_list: List[float] = []
+
+            for r in per_seed_temporal_rows:
+                if str(r["model"]) != m:
+                    continue
+                vmed = _finite_float(r.get(f"{metric}__median", None))
+                viqr = _finite_float(r.get(f"{metric}__iqr", None))
+                if vmed is not None:
+                    med_list.append(float(vmed))
+                if viqr is not None:
+                    iqr_list.append(float(viqr))
+
+            med_arr = np.asarray(med_list, dtype=np.float64)
+            iqr_arr = np.asarray(iqr_list, dtype=np.float64)
+
+            s_med = _seed_stats(med_arr)
+            s_iqr = _seed_stats(iqr_arr)
+
+            row["n_seeds"] = max(row["n_seeds"], int(s_med["n"]))
+
+            # seed-median distribution
+            row[f"{metric}__seedmed_mean"] = s_med["mean"]
+            row[f"{metric}__seedmed_var"] = s_med["var"]
+            row[f"{metric}__seedmed_median"] = s_med["median"]
+            row[f"{metric}__seedmed_iqr"] = s_med["iqr"]
+            row[f"{metric}__seedmed_q25"] = s_med["q25"]
+            row[f"{metric}__seedmed_q50"] = s_med["q50"]
+            row[f"{metric}__seedmed_q75"] = s_med["q75"]
+
+            # seed-IQR distribution
+            row[f"{metric}__seediqr_mean"] = s_iqr["mean"]
+            row[f"{metric}__seediqr_var"] = s_iqr["var"]
+            row[f"{metric}__seediqr_median"] = s_iqr["median"]
+            row[f"{metric}__seediqr_iqr"] = s_iqr["iqr"]
+            row[f"{metric}__seediqr_q25"] = s_iqr["q25"]
+            row[f"{metric}__seediqr_q50"] = s_iqr["q50"]
+            row[f"{metric}__seediqr_q75"] = s_iqr["q75"]
+
+        out_rows.append(row)
+
+    # sort: best (lowest) by win_rate_metric seed-median median
+    sort_key = f"{win_rate_metric}__seedmed_median"
+    out_rows.sort(key=lambda r: float(r.get(sort_key, float("inf"))))
+    return out_rows
 
 def pick_representative_seed(per_seed_rows: List[Dict[str, Any]], rep_model: str, rep_metric: str) -> Optional[int]:
     rep_model = MODEL_ALIASES.get(rep_model, rep_model)
@@ -570,7 +822,7 @@ def plot_ccdf_seed_stability(
 
     # --- inline "pretty" labels (NO $ anywhere here) ---
     series_labels = {
-        "series__nll_pt": r"\mathrm{NLL}_{\mathrm{point}}(t)",
+        "series__nll_pt": r"\mathrm{NLL}(t)",
         "series__nll_set": r"\mathrm{NLL}(t)",
         "series__mse": r"\mathrm{MSE}(t)",
     }
@@ -681,7 +933,7 @@ def plot_failure_rate_and_severity(
 
     # --- math-safe labels ---
     series_labels = {
-        "series__nll_pt": r"\mathrm{NLL}_{\mathrm{point}}(t)",
+        "series__nll_pt": r"\mathrm{NLL}(t)",
         "series__nll_set": r"\mathrm{NLL}(t)",
         "series__mse": r"\mathrm{MSE}(t)",
     }
@@ -1274,6 +1526,27 @@ def gen_multi_seed_report(cfg: AggConfig) -> Dict[str, Any]:
     save_csv(cfg.out_dir / "per_seed_table.csv", per_seed_rows)
     save_json(cfg.out_dir / "per_seed_table.json", per_seed_rows)
 
+    DEBUG = False
+    if DEBUG:
+        # ---- NEW: temporal median/IQR per seed ----
+        per_seed_temporal_rows = build_per_seed_temporal_rows(
+            seed_dirs,
+            cfg,
+            temporal_metrics=("nll_set", "mse"),   # add "nll_pt" too if you want
+            allow_scalar_fallback=True,
+        )
+        save_csv(cfg.out_dir / "per_seed_temporal_table.csv", per_seed_temporal_rows)
+        save_json(cfg.out_dir / "per_seed_temporal_table.json", per_seed_temporal_rows)
+
+        # ---- NEW: aggregated table across seeds using temporal medians/IQRs ----
+        agg_temporal_rows = aggregate_temporal_seed_table(
+            per_seed_temporal_rows,
+            metrics=("nll_set", "mse"),
+            win_rate_metric="nll_set",  # or "mse" if you want the win-rate defined by MSE
+        )
+        save_csv(cfg.out_dir / "agg_temporal_seedmed_table.csv", agg_temporal_rows)
+        save_json(cfg.out_dir / "agg_temporal_seedmed_table.json", agg_temporal_rows)
+
     # aggregated rows (model)
     agg_rows, raw_np = aggregate_by_model(per_seed_rows, cfg, sort_by="nll_set")
     save_csv(cfg.out_dir / "agg_table.csv", agg_rows)
@@ -1388,13 +1661,13 @@ if __name__ == "__main__":
     run = "jena_climate_opt"
 
     if run == "jena_climate_opt":
-        MAIN_PATH = Path(r"C:\Users\ohaq\OneDrive - RTX\Documents\LatentTrack\results\jena_climate_opt")
+        MAIN_PATH = Path(r"results\jena_climate_opt")
     elif run == "jena_climate_no_opt":
-        MAIN_PATH = Path(r"C:\Users\ohaq\OneDrive - RTX\Documents\LatentTrack\results\jena_climate_no_opt")
+        MAIN_PATH = Path(r"results\jena_climate_no_opt")
     elif run == "synthetic_e1_opt":
-        MAIN_PATH = Path(r"C:\Users\ohaq\OneDrive - RTX\Documents\LatentTrack\results\synthetic_e1_opt")
+        MAIN_PATH = Path(r"results\synthetic_e1_opt")
     elif run == "synthetic_e1_no_opt":
-        MAIN_PATH = Path(r"C:\Users\ohaq\OneDrive - RTX\Documents\LatentTrack\results\synthetic_e1_no_opt")
+        MAIN_PATH = Path(r"results\synthetic_e1_no_opt")
     else:
         raise ValueError(f"Unknown run='{run}'")
 

@@ -39,7 +39,7 @@ def make_common() -> Dict[str, Any]:
             "stride_static": 32,       # 32
             "window_state": 256,       # 256
             "stride_state": np.nan, # Only applicable for "exact" or "approx", put nan as a placeholder for "chunk"
-            "seeds": [0,1,2,3,4],
+            "seeds": [100*n for n in range(25)],
             "lr": 1e-4,
             "grad_clip": 1.0,
 
@@ -73,11 +73,11 @@ def make_common() -> Dict[str, Any]:
             "enable_timing": True,
 
             # AMP optimization
-            "use_amp": False,
+            "use_amp": True,
             "amp_dtype": "bf16",        # bf16 or fp16 
 
             # Compile optimization
-            "use_compile": False,
+            "use_compile": True,
             "compile_mode": "reduce-overhead",       # "reduce-overhead" or "max-autotune"
             "compile_dynamic": True,
             "compile_fullgraph": False,
@@ -148,10 +148,10 @@ def make_lt_unstructured() -> Dict[str, Any]:
         "enc_dim": 11,
         "state_dim": 64,     # 64
         "pred_hidden": 10,
-        "z_dim": 16,         # 8
+        "z_dim": 8,         # 8
 
         "lt_head_only": False,
-        "hyper_hidden_dim": 30,     # 15
+        "hyper_hidden_dim": 15,     # 15
     }
 
 
@@ -166,7 +166,7 @@ def make_lt_structured() -> Dict[str, Any]:
         "z_dim": 8,         # 8
 
         "lt_head_only": False,
-        "hyper_hidden_dim": 28,     # 14
+        "hyper_hidden_dim": 14,     # 14
 
         "kl_mc": 1,
     }

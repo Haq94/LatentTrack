@@ -70,13 +70,13 @@ def jena_climate_ablation_kl_warmup():
 
 def run():
     p = argparse.ArgumentParser()
-    p.add_argument("--exp", choices=["synthetic_e1", "jena_climate", "all"], default="all")
+    p.add_argument("--exp", choices=["jena_climate"], default="jena_climate")
     args = p.parse_args()
 
     if args.exp in ("jena_climate", "all"):
         jena_climate_exp()
-    if args.exp in ("e1_synthetic", "all"):
-        synthetic_e1_exp()
+    # if args.exp in ("e1_synthetic", "all"):
+    #     synthetic_e1_exp()
     # if args.exp in ("jena_climate", "all"):
     #     jena_climate_exp()
 

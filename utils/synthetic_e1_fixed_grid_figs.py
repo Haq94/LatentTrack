@@ -880,8 +880,8 @@ def plot_probe_figs(
 # -------------------------
 if __name__ == "__main__":
     # ===== USER CONFIG =====
-    seed_root = Path(r"C:\Users\ohaq\OneDrive - RTX\Documents\LatentTrack\results\synthetic_e1_opt\seed_1600")
-    seed_root = Path(r"C:\Users\ohaq\OneDrive - RTX\Documents\LatentTrack\results\synthetic_e1_no_opt\seed_1100")
+    seed_root = Path(r"results\synthetic_e1_opt\seed_1600")
+    seed_root = Path(r"results\synthetic_e1_no_opt\seed_1100")
 
     models_to_run = [
         "LT_structured",
