@@ -55,3 +55,21 @@ update-matched budget (24 epochs, warm-up 575):
 Files: `results/r3_etth2/*_table.txt`, `results/r3_etth2/robust_*.json`
 (per-seed values and rank-1 shares). `ETTh2_cur.csv` is the public ETTh2 file
 with an added OT_now column.
+
+### Target-scaling ablation (same Jena-matched inputs, y standardised with train-split stats)
+
+Metrics converted back to raw units. Median across 5 seeds [min, max]:
+
+| Model | NLL trim | MSE trim | MSE median |
+|---|---|---|---|
+| LT-S | 3.23 [2.84, 3.53] | 26.0 [15.9, 47.7] | 11.1 |
+| LT-U | 2.74 [2.32, 3.24] | 13.9 [5.5, 25.4] | 5.61 |
+| DSSM | 2.93 [2.59, 3.26] | 12.0 [9.1, 22.3] | 7.09 |
+
+Standardising the target leaves LT almost unchanged but fixes DSSM (trimmed
+MSE 189 -> 12). With a standardised target LT-U has the best NLL of the three
+stateful models and LT-U and DSSM are close on MSE; LT-S is behind. So the large
+LT-over-DSSM margin on raw ETTh2 comes from DSSM's sensitivity to target scale,
+and the Dec 17 DSSM-first ordering came from target standardisation (plus OT
+lags), not from a bug in the original code. Online gradient baselines and
+persistence beat all three stateful models in both settings.
