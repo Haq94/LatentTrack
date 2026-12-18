@@ -1,0 +1,14 @@
+{
+  "mse": 0.9197836920864422,
+  "rmse": 0.7252077754799849,
+  "nll_pt": 1.471579206078969,
+  "var_tot": 0.5043977406137933,
+  "cov1": 0.6293245469522241,
+  "cov2": 0.8446331263464707,
+  "ds": "elec140",
+  "model": "DSSM",
+  "variant": "_ep16_wu575",
+  "seed": 100,
+  "wall_s": 1269.2881917953491,
+  "save_folder": "/home/user/campaign/code/lt_faithful/results/elec140/DSSM_ep16_wu575_s100/elec140"
+}

@@ -1,0 +1,10 @@
+etth2c [{m}_ep24_wu575_s*]  per seed -> median across seeds [min,max]
+LT_structured    n=5 nll_mean 3.9 [3.06,4.09]  nll_trim 3.86 [3.03,3.94]  nll_med 3.96 [2.99,3.97]  mse_mean 24.4 [14.6,35]  mse_trim 21.9 [12.9,29.2]  mse_med 9.83 [4.87,11.9]
+LT_unstructured  n=5 nll_mean 3.76 [3.1,3.96]  nll_trim 3.75 [3.06,3.96]  nll_med 3.94 [3.03,3.95]  mse_mean 15.5 [10.1,31.8]  mse_trim 14 [9.02,29.6]  mse_med 5.52 [3.67,14.2]
+DSSM             n=5 nll_mean 3.65 [3.56,3.88]  nll_trim 3.62 [3.53,3.85]  nll_med 3.67 [3.61,3.86]  mse_mean 199 [171,255]  mse_trim 189 [161,243]  mse_med 61.9 [49,97.9]
+OGD-SGD-x        n=5 nll_mean 5.19 [3.05,12.5]  nll_trim 3.3 [2.3,5.17]  nll_med 1.29 [1.21,1.36]  mse_mean 1.99 [1.82,2.32]  mse_trim 1.78 [1.62,2.08]  mse_med 0.437 [0.403,0.601]
+OGD-Adam-x       n=5 nll_mean 5.56 [5.39,6.34]  nll_trim 4.57 [4.37,4.89]  nll_med 1.65 [1.61,2.03]  mse_mean 3.38 [3.1,5.73]  mse_trim 3.04 [2.78,5.03]  mse_med 0.885 [0.799,1.62]
+Static-MLP-x     n=5 nll_mean 4.19 [2.61,22.3]  nll_trim 3.63 [2.47,10.6]  nll_med 2.29 [1.96,3.55]  mse_mean 3.97 [3.7,6.75]  mse_trim 3.78 [3.54,6.48]  mse_med 2.54 [2.26,4.63]
+% rank-1 nll (median over 5 shared seeds): LT_structured 2.6, LT_unstructured 1.1, DSSM 1.3, OGD-SGD-x 45.4, OGD-Adam-x 33.2, Static-MLP-x 16.2
+% rank-1 mse (median over 5 shared seeds): LT_structured 9.8, LT_unstructured 10.6, DSSM 3.6, OGD-SGD-x 40.6, OGD-Adam-x 24.3, Static-MLP-x 15.8
+persistence MSE mean 1.63 trim 1.45 median 0.434

@@ -1,0 +1,7 @@
+etth2 [{m}_s*]  per seed -> median across seeds [min,max]
+LT_structured    n=5 nll_mean 6.77 [4.19,186]  nll_trim 6.61 [4.17,181]  nll_med 6.63 [4.08,122]  mse_mean 547 [249,591]  mse_trim 531 [232,574]  mse_med 331 [102,374]
+LT_unstructured  n=5 nll_mean 4.5 [4.1,5.89]  nll_trim 4.48 [4.1,5.86]  nll_med 4.36 [4.13,5.69]  mse_mean 436 [59,548]  mse_trim 421 [55.6,530]  mse_med 231 [38.5,306]
+DSSM             n=5 nll_mean 10.1 [4.93,25.9]  nll_trim 9.97 [4.89,25.3]  nll_med 8.66 [4.53,19.9]  mse_mean 574 [537,588]  mse_trim 557 [520,571]  mse_med 359 [326,370]
+% rank-1 nll (median over 5 shared seeds): LT_structured 2.5, LT_unstructured 73.5, DSSM 11.1
+% rank-1 mse (median over 5 shared seeds): LT_structured 18.8, LT_unstructured 80.7, DSSM 0.5
+persistence MSE mean 1.63 trim 1.45 median 0.434

@@ -1,0 +1,14 @@
+{
+  "mse": 2.4012908426378616,
+  "rmse": 1.1601545029365734,
+  "nll_pt": 1.8465563153271862,
+  "var_tot": 2.5169005542634753,
+  "cov1": 0.7134710429603346,
+  "cov2": 0.948042073248004,
+  "ds": "elec140",
+  "model": "LT_structured",
+  "variant": "_ep16_wu575",
+  "seed": 300,
+  "wall_s": 1875.3969459533691,
+  "save_folder": "/home/user/campaign/code/lt_faithful/results/elec140/LT_structured_ep16_wu575_s300/elec140"
+}

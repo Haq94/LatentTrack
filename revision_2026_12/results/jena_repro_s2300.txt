@@ -1,0 +1,10 @@
+Seed 2300, Jena eval, Haq's checkpoints + Haq's eval_regression_stateful (CPU, float32, K_eval 100, seed_eval 1234)
+LTS   NLL mean/trim/median  reproduced 6.791 / 2.442 / 2.329   paper 6.29 / 2.44 / 2.33
+LTS   MSE mean/trim/median  reproduced 9490 / 6.306 / 1.971   paper 1.01e+04 / 6.32 / 1.98
+LTU   NLL mean/trim/median  reproduced 1.1e+10 / 2.730 / 2.619   paper 1.22e+10 / 2.73 / 2.62
+LTU   MSE mean/trim/median  reproduced 1.615e+04 / 16.240 / 4.757   paper 1.698e+04 / 16.26 / 4.68
+DSSM  NLL mean/trim/median  reproduced 2.97 / 2.874 / 2.948   paper 2.97 / 2.87 / 2.95
+DSSM  MSE mean/trim/median  reproduced 69.68 / 45.293 / 15.328   paper 69.68 / 45.29 / 15.38
+nll % rank-1 among {LT-S,LT-U,DSSM}: [np.float64(60.0), np.float64(19.4), np.float64(20.6)]
+mse % rank-1 among {LT-S,LT-U,DSSM}: [np.float64(56.2), np.float64(26.3), np.float64(17.5)]
+persistence (predict last revealed target) MSE mean 1.008 trim 0.836 median 0.240
