@@ -73,3 +73,38 @@ LT-over-DSSM margin on raw ETTh2 comes from DSSM's sensitivity to target scale,
 and the Dec 17 DSSM-first ordering came from target standardisation (plus OT
 lags), not from a bug in the original code. Online gradient baselines and
 persistence beat all three stateful models in both settings.
+
+## 3. Third dataset: Electricity (round 4)
+
+Data: the public LSTNet release of UCI ElectricityLoadDiagrams (321 clients,
+hourly kW, 2012 to 2014). Target client 140 (median client by mean load).
+x = the 6 clients most correlated with it on the first 70% of rows, plus its
+current load (the Tpot analogue); target = its load one hour ahead; units of
+100 kW. Build with `scripts/make_elec.py electricity.txt.gz 140 elec_c140.csv`
+(checked to reproduce the file used here exactly). Train/eval shift is milder
+than ETTh2 (0.27 train sd vs 0.64).
+
+Same Jena pipeline and raw target, budget matched to Jena (16 epochs x 72
+updates = 1152 updates, warm-up 575), 5 seeds (0, 100, 200, 300, 400).
+Median across seeds [min, max]:
+
+| Model | NLL mean | NLL trim | NLL median | MSE mean | MSE trim | MSE median |
+|---|---|---|---|---|---|---|
+| LT-S | 1.22 [1.18, 3.95] | 1.16 [1.12, 1.77] | 1.04 | 0.650 | 0.557 [0.491, 2.01] | 0.257 |
+| LT-U | 1.34 | 1.29 | 1.19 | 0.787 | 0.683 [0.476, 1.09] | 0.332 |
+| DSSM | 1.48 | 1.38 [1.36, 1.47] | 0.774 | 0.816 | 0.729 [0.557, 0.882] | 0.236 |
+| OGD-SGD (same x) | 1.78 | 1.37 | 0.464 | 0.408 | 0.350 | 0.139 |
+| OGD-Adam (same x) | 2.41 | 1.83 | 0.438 | 0.388 | 0.329 | 0.110 |
+| Static MLP (same x) | 1.01 | 0.931 | 0.692 | 0.430 | 0.376 | 0.181 |
+| Persistence | | | | 0.487 | 0.422 | 0.137 |
+
+Against DSSM, LT-S is better on the mean and trimmed metrics (the paper's
+headline metrics) for both NLL and MSE; DSSM is better on the medians. Two LT-S
+seeds (300, 400) are much worse on every metric (trimmed MSE 2.0 and 1.7); the
+other three give trimmed MSE 0.49 to 0.56 and trimmed NLL 1.12 to 1.16. Against the simple
+references, LT does not win here: the online gradient baselines, the static
+MLP and persistence all have lower MSE, and the static MLP has the lowest
+trimmed NLL.
+
+Files: `results/r4_elec/elec140_ep16_table.txt`, `robust_elec140_*.json`
+(per-seed values, rank-1 shares), `elec140_runs/*/summary.json`.

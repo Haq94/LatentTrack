@@ -49,6 +49,14 @@ DATASETS = {
     # x_t = 6 load covariates + OT_t (current, already revealed), y = OT_{t+1}; no other lags.
     "etth2c": dict(csv=DATA / "ett/ETTh2_cur.csv", target_col="OT", drop_cols=["date"], x_dim=7,
                    horizon=1, downsample=1),
+    # Electricity (LSTNet release, 321 clients, hourly 2012-2014): target client 140 (median load),
+    # x = its current load + current loads of the 6 clients most correlated with it on the train split;
+    # y = client 140 load at t+1. Units: 100 kW (so values are of order 1-10, like Jena degC).
+    "elec140": dict(csv=DATA / "elec/elec_c140.csv", target_col="y", drop_cols=["date"], x_dim=7,
+                    horizon=1, downsample=1),
+    # Second Electricity client for robustness: client 112 (75th-percentile mean load), same construction, 100 kW units.
+    "elec112": dict(csv=DATA / "elec/elec_c112.csv", target_col="y", drop_cols=["date"], x_dim=7,
+                    horizon=1, downsample=1),
     "etth2l": dict(csv=DATA / "ett/ETTh2_lag8.csv", target_col="OT", drop_cols=["date"], x_dim=14,
                    horizon=1, downsample=1),
 }
