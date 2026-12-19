@@ -1,0 +1,7 @@
+elec112 [{m}_ep16_wu575_s*]  per seed -> median across seeds [min,max]
+LT_structured    n=1 nll_mean 2.84 [2.84,2.84]  nll_trim 2.81 [2.81,2.81]  nll_med 2.71 [2.71,2.71]  mse_mean 9.04 [9.04,9.04]  mse_trim 8.01 [8.01,8.01]  mse_med 3.81 [3.81,3.81]
+LT_unstructured  n=1 nll_mean 2.37 [2.37,2.37]  nll_trim 2.24 [2.24,2.24]  nll_med 2.04 [2.04,2.04]  mse_mean 5.52 [5.52,5.52]  mse_trim 4.47 [4.47,4.47]  mse_med 1.29 [1.29,1.29]
+DSSM             n=2 nll_mean 2.8 [2.75,2.84]  nll_trim 2.64 [2.63,2.65]  nll_med 2.58 [2.55,2.61]  mse_mean 14.2 [13.6,14.7]  mse_trim 13.2 [12.7,13.7]  mse_med 6.13 [5.69,6.56]
+% rank-1 nll (median over 1 shared seeds): LT_structured 5.8, LT_unstructured 63.3, DSSM 30.9
+% rank-1 mse (median over 1 shared seeds): LT_structured 23.0, LT_unstructured 55.6, DSSM 21.4
+persistence MSE mean 4.5 trim 3.58 median 0.422

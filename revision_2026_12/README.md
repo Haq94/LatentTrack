@@ -108,3 +108,14 @@ trimmed NLL.
 
 Files: `results/r4_elec/elec140_ep16_table.txt`, `robust_elec140_*.json`
 (per-seed values, rank-1 shares), `elec140_runs/*/summary.json`.
+
+### Second Electricity client 112 (PARTIAL, stopped early)
+
+Client 112 (75th percentile by mean load; build with `scripts/make_elec.py electricity.txt.gz 112`;
+values in this run's CSV were scaled to 100 kW units). Only 4 of the planned 15 runs finished before
+the work was paused: LT-S seed 0, LT-U seed 0, DSSM seeds 0 and 100. No online gradient baselines yet.
+On seed 0, trimmed MSE is LT-U 4.47, LT-S 8.01, DSSM 13.7 (persistence 3.58); trimmed NLL LT-U 2.24,
+DSSM 2.65, LT-S 2.81. One seed is not enough to draw conclusions. Files:
+`results/r4_elec/elec112_PARTIAL_table.txt`, `elec112_runs_PARTIAL/`.
+Not yet run: the remaining 11 client-112 runs, client-112 baselines, and a target-standardisation
+ablation on client 140 (script `logs/r3/run7.sh` on the work machine, not started).

@@ -1,0 +1,14 @@
+{
+  "mse": 9.035411253455472,
+  "rmse": 2.333695014489043,
+  "nll_pt": 2.8357323973581616,
+  "var_tot": 65.5956100193875,
+  "cov1": 0.9337219617285515,
+  "cov2": 0.9836522620707134,
+  "ds": "elec112",
+  "model": "LT_structured",
+  "variant": "_ep16_wu575",
+  "seed": 0,
+  "wall_s": 753.1571242809296,
+  "save_folder": "/home/user/campaign/code/lt_faithful/results/elec112/LT_structured_ep16_wu575_s0/elec112"
+}

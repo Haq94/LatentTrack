@@ -1,0 +1,14 @@
+{
+  "mse": 13.647762766944574,
+  "rmse": 2.9132007904763366,
+  "nll_pt": 2.747705847512118,
+  "var_tot": 20.494529315930116,
+  "cov1": 0.8386769737675833,
+  "cov2": 0.9576732986947155,
+  "ds": "elec112",
+  "model": "DSSM",
+  "variant": "_ep16_wu575",
+  "seed": 100,
+  "wall_s": 529.9811964035034,
+  "save_folder": "/home/user/campaign/code/lt_faithful/results/elec112/DSSM_ep16_wu575_s100/elec112"
+}
