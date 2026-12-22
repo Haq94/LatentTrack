@@ -119,3 +119,38 @@ DSSM 2.65, LT-S 2.81. One seed is not enough to draw conclusions. Files:
 `results/r4_elec/elec112_PARTIAL_table.txt`, `elec112_runs_PARTIAL/`.
 Not yet run: the remaining 11 client-112 runs, client-112 baselines, and a target-standardisation
 ablation on client 140 (script `logs/r3/run7.sh` on the work machine, not started).
+
+## 4. Uncertainty scores and probabilistic persistence (round 5)
+
+`scripts/agg_unc.py` adds CRPS (Gaussian with the predictive mean and total variance), 90% interval
+coverage and width, and a probabilistic persistence baseline: mean = last revealed target, variance =
+mean squared one-step persistence error over earlier steps (causal, no training data). On Jena
+(seed 2300, the paper's own checkpoints and evaluation code, no retraining) it scores trimmed NLL 1.34
+and trimmed CRPS 0.50, against 2.44 and 1.48 for LT-Structured. Tables:
+`results/r5_uncertainty/uncertainty_tables.txt`.
+
+## 5. Multi-step forecasting (round 5, evaluation only)
+
+`scripts/forecast_eval.py`: from the filtered state at each forecast origin, K=100 sample paths run
+forward with no new observations; each path predicts, draws a target from its own predictive and
+updates its own state with that draw. Covariates are held at the last available values. Horizons 1, 6
+and 24 steps (hours); origins every 5 steps so all hours of the day are covered. Jena uses the paper's
+seed-2300 checkpoints; Electricity client 140 uses the 5 seeds above. `scripts/fc_score.py` adds a
+random walk and a same-hour-yesterday (seasonal naive) baseline with causally estimated variance,
+and the static MLP and online-gradient models with covariates held fixed. Tables:
+`results/r5_forecast/forecast_tables.txt`.
+
+Trimmed NLL (median across seeds):
+
+| Data, horizon | LT-S | LT-U | DSSM | Random walk | Seasonal naive | Static MLP |
+|---|---|---|---|---|---|---|
+| Jena, 1 h | 2.44 | 2.73 | 2.87 | 1.34 | 2.58 | |
+| Jena, 6 h | 3.03 | 3.11 | 4.14 | 2.80 | 2.58 | |
+| Jena, 24 h | 2.87 | 3.05 | 4.36 | 2.58 | 2.58 | |
+| Electricity, 1 h | 1.15 | 1.29 | 1.36 | 0.97 | 1.09 | 0.92 |
+| Electricity, 6 h | 3.65 | 3.57 | 6.98 | 2.30 | 1.09 | 6.52 |
+| Electricity, 24 h | 1.25 | 1.30 | 1.18 | 1.12 | 1.12 | 1.46 |
+
+LT-Structured beats DSSM at every horizon on Jena and at 1 h and 6 h on Electricity, but the naive
+baselines are better than every learned model at every horizon on Jena and at 1 h and 6 h on
+Electricity. At 6 h on Electricity the learned models' 90% intervals cover only 31 to 48% of targets.
