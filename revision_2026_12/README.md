@@ -154,3 +154,10 @@ Trimmed NLL (median across seeds):
 LT-Structured beats DSSM at every horizon on Jena and at 1 h and 6 h on Electricity, but the naive
 baselines are better than every learned model at every horizon on Jena and at 1 h and 6 h on
 Electricity. At 6 h on Electricity the learned models' 90% intervals cover only 31 to 48% of targets.
+
+Check of the 6-hour Electricity result (no bug found): the load has a strong daily cycle (hourly means
+3.7 to 8.4), so the value 6 hours ahead differs from the current one by 2.0 on average, while the value
+24 hours ahead is back near it (0.51, the same as 1 hour ahead). The random walk and the static MLP,
+which use no rollout, show the same 6-hour dip. For LT-S, the rollout forecast is almost identical to
+reusing the one-step forecast (trimmed MSE 5.26 vs 5.24 on seed 0), and its predictive variance does not
+grow with horizon (median 0.92 at 1, 6 and 24 hours), which is why 90% coverage falls to 46% at 6 hours.
