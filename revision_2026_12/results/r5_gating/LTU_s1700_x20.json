@@ -1,0 +1,16 @@
+{
+ "ckpt": "/home/user/r3/ckpt/s1700_LTU",
+ "gate": 0.0,
+ "xgate": 20.0,
+ "steps": 21027,
+ "gated_updates": 0,
+ "xgated_steps": 3,
+ "nll_mean": 2.7940702321452626,
+ "nll_trim": 2.775470779809907,
+ "nll_med": 2.7711055278778076,
+ "mse_mean": 6.207880231486771,
+ "mse_trim": 5.297011700274109,
+ "mse_med": 2.2593777179718018,
+ "nll_max": 10.836021423339844,
+ "argmax": 0
+}

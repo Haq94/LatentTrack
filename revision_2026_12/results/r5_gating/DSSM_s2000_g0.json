@@ -1,0 +1,16 @@
+{
+ "ckpt": "/home/user/r3/ckpt/s2000_DSSM",
+ "gate": 0.0,
+ "xgate": 0.0,
+ "steps": 21027,
+ "gated_updates": 0,
+ "xgated_steps": 0,
+ "nll_mean": 6794647.165732517,
+ "nll_trim": 2.9439046955443073,
+ "nll_med": 2.985342502593994,
+ "mse_mean": 52.90226834257058,
+ "mse_trim": 46.9108360080095,
+ "mse_med": 16.216833114624023,
+ "nll_max": 47915175936.0,
+ "argmax": 8199
+}

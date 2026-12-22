@@ -1,0 +1,16 @@
+{
+ "ckpt": "/home/user/r3/ckpt/s2300_LTU",
+ "gate": 0.0,
+ "xgate": 0.0,
+ "steps": 21027,
+ "gated_updates": 0,
+ "xgated_steps": 0,
+ "nll_mean": 13162687812.674465,
+ "nll_trim": 2.729466541519986,
+ "nll_med": 2.6195921897888184,
+ "mse_mean": 15542.60284503248,
+ "mse_trim": 16.226793188988484,
+ "mse_med": 4.71240234375,
+ "nll_max": 276771836526592.0,
+ "argmax": 8199
+}

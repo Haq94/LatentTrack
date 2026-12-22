@@ -1,0 +1,16 @@
+{
+ "ckpt": "/home/user/r3/ckpt/s2100_LTU",
+ "gate": 0.0,
+ "xgate": 0.0,
+ "steps": 21027,
+ "gated_updates": 0,
+ "xgated_steps": 0,
+ "nll_mean": 14.5902120110969,
+ "nll_trim": 2.5843418023368323,
+ "nll_med": 2.5418996810913086,
+ "mse_mean": 74557.1770191725,
+ "mse_trim": 6.224891150768449,
+ "mse_med": 2.371100664138794,
+ "nll_max": 148124.03125,
+ "argmax": 8199
+}

@@ -1,0 +1,16 @@
+{
+ "ckpt": "/home/user/r3/ckpt/s2000_LTS",
+ "gate": 0.0,
+ "xgate": 20.0,
+ "steps": 21027,
+ "gated_updates": 0,
+ "xgated_steps": 3,
+ "nll_mean": 2.665179262069638,
+ "nll_trim": 2.632122758257519,
+ "nll_med": 2.5174331665039062,
+ "mse_mean": 22.184859078101866,
+ "mse_trim": 16.148685604930385,
+ "mse_med": 3.70807147026062,
+ "nll_max": 25.628097534179688,
+ "argmax": 0
+}

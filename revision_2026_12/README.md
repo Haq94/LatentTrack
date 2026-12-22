@@ -161,3 +161,35 @@ Check of the 6-hour Electricity result (no bug found): the load has a strong dai
 which use no rollout, show the same 6-hour dip. For LT-S, the rollout forecast is almost identical to
 reusing the one-step forecast (trimmed MSE 5.26 vs 5.24 on seed 0), and its predictive variance does not
 grow with horizon (median 0.92 at 1, 6 and 24 hours), which is why 90% coverage falls to 46% at 6 hours.
+
+### Forecasting redone with LT's own h-step predictive
+
+`forecast_eval.py --mode latent` (default now) uses the model's predictive with no observations:
+p(y_{s+h-1} | data to s-1) = E over z_{s-1} ~ q(z | h_{s-1}), then z_s, ..., z_{s+h-1} drawn from the
+transition p(z_i | h_{s-1}, z_{i-1}) with h held fixed (it changes only with observations), of
+N(y; f_theta(z_{s+h-1})(x_s)); Monte Carlo with K=100. LT-Unstructured and DSSM draw z from a prior
+p(z | h_{s-1}) with no dependence on the previous z, so with no observations their h-step predictive
+equals the one-step one. Result: the variance still does not grow with h, because the learned
+LT-Structured transition forgets the previous latent almost at once (on the seed-2300 Jena checkpoint,
+the singular values of its mean map in z are 0.01 to 0.22). Scores (`results/r5_forecast_latent`) are
+within MC noise of the earlier rollout.
+
+## 6. Inference-only gating on the Jena checkpoints (5 seeds: 1700, 2000, 2100, 2300, 2400)
+
+The Jena mean-NLL spike comes from three consecutive hours where a wind-speed sensor in the inputs
+reads -9999 (standardised value about -6,500). `gating_eval.py` replays the paper's evaluation
+exactly (no-gate rerun reproduces the paper) and adds:
+- standard innovation gating (skip the state update when (y - mean)^2 / var > 6.63 or 10.83): does not
+  help, because the spike happens in the predictions at the bad steps, before the target is seen;
+  skipping updates also degrades the filter (seed 2300, LT-S trimmed NLL 2.44 -> 4.97).
+- input gating: any standardised covariate with |x| > 20 is replaced by its last accepted value
+  (triggers on exactly those 3 steps). Median over 5 seeds:
+
+| Model | NLL mean, no gate -> gated | NLL trim | MSE mean, no gate -> gated | MSE trim |
+|---|---|---|---|---|
+| LT-S | 5.97 -> 2.57 | 2.55 -> 2.55 | 10,060 -> 10.4 | 9.43 -> 9.42 |
+| LT-U | 14.6 -> 2.67 | 2.65 -> 2.65 | 33,520 -> 7.83 | 6.29 -> 6.28 |
+| DSSM | 3.04 -> 3.01 | 2.94 -> 2.94 | 66.1 -> 51.4 | 46.9 -> 46.9 |
+
+With the same input gate applied to every model, LT-S and LT-U beat DSSM on the untrimmed means as
+well as the trimmed and median statistics.

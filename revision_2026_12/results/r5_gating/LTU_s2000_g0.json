@@ -1,0 +1,16 @@
+{
+ "ckpt": "/home/user/r3/ckpt/s2000_LTU",
+ "gate": 0.0,
+ "xgate": 0.0,
+ "steps": 21027,
+ "gated_updates": 0,
+ "xgated_steps": 0,
+ "nll_mean": 6.224568072459313,
+ "nll_trim": 2.31048127104193,
+ "nll_med": 2.2156453132629395,
+ "mse_mean": 14621.069402500647,
+ "mse_trim": 6.288667853352603,
+ "mse_med": 1.706371545791626,
+ "nll_max": 44867.33984375,
+ "argmax": 8199
+}

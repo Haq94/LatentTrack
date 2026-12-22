@@ -22,8 +22,8 @@ def score(mean, var, y, nll=None):
     se = (mean - y) ** 2; c = crps_gauss(mean, var, y)
     return dict(nll_trim=trim(nll), nll_med=float(np.median(nll)), mse_trim=trim(se), mse_med=float(np.median(se)),
                 crps_trim=trim(c), cov90=float(np.mean(np.abs(y - mean) <= Z90 * np.sqrt(var))))
-def main(name, hs=(1, 6, 24)):
-    files = sorted((F / name).glob("*.npz")); assert files, name
+def main(name, hs=(1, 6, 24), base=None, tag=""):
+    files = sorted(((base or F) / name).glob("*.npz")); assert files, name
     ref = np.load(files[0]); o = ref["origins"]; y = ref["y_all"]; T = len(y)
     table = {}
     for h in hs:
@@ -39,6 +39,13 @@ def main(name, hs=(1, 6, 24)):
             keep = np.isin(s_all, o) & ~np.isnan(v)
             idx = np.searchsorted(s_all, o[np.isin(o, s_all[keep])])
             by[bname] = [score(pred[idx], v[idx], y[s_all[idx] + h - 1])]
+        if tag == "latent":  # LT-U and DSSM: the h-step predictive with no observations equals the one-step predictive (state frozen)
+            frozen = ({"LTU": ["/home/user/r3/lt_repo/out/s2300_LTU"], "DSSM": ["/home/user/r3/lt_repo/out/s2300_DSSM"]} if name == "jena" else
+                      {m: [str(x) for x in sorted((RES / name).glob(f"{m}_ep16_wu575_s*"))] for m in ("LT_unstructured", "DSSM")})
+            for m, dirs in frozen.items():
+                for dd in dirs:
+                    z = np.load(next(Path(dd).rglob("test_metrics.npz"))); mu = z["series__mean"].ravel(); va = z["series__var_tot"].ravel()
+                    by.setdefault(m, []).append(score(mu[o], va[o], y[u]))
         if name != "jena":
             for m in ("Static-MLP-x", "OGD-SGD-x", "OGD-Adam-x"):
                 for d in sorted((RES / name).glob(f"{m}_s*")):
@@ -48,11 +55,12 @@ def main(name, hs=(1, 6, 24)):
         for k, lst in by.items():
             rows[k] = {m: float(np.median([r[m] for r in lst])) for m in lst[0]}; rows[k]["n"] = len(lst)
         table[h] = rows
-    Path(f"/home/user/r3/lt/forecast_{name}.json").write_text(json.dumps(table, indent=1))
+    Path(f"/home/user/r3/lt/forecast{tag and "_"+tag}_{name}.json").write_text(json.dumps(table, indent=1))
     for h, rows in table.items():
         print(f"\n{name}  horizon {h} (median across seeds; {len(o)} origins)")
         print(f"{'model':16s} n  NLLtrim NLLmed MSEtrim MSEmed CRPStrim cov90")
         for k, r in rows.items():
             print(f"{k:16s} {r['n']}  {r['nll_trim']:.3g}  {r['nll_med']:.3g}  {r['mse_trim']:.3g}  {r['mse_med']:.3g}  {r['crps_trim']:.3g}  {r['cov90']:.2f}")
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if len(sys.argv) > 2 and sys.argv[2] == "latent": main(sys.argv[1], base=Path("/home/user/r3/lt/forecast_latent"), tag="latent")
+    else: main(sys.argv[1])

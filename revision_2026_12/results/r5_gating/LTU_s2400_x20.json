@@ -1,0 +1,16 @@
+{
+ "ckpt": "/home/user/r3/ckpt/s2400_LTU",
+ "gate": 0.0,
+ "xgate": 20.0,
+ "steps": 21027,
+ "gated_updates": 0,
+ "xgated_steps": 3,
+ "nll_mean": 2.669407656094473,
+ "nll_trim": 2.6460699347910954,
+ "nll_med": 2.610819101333618,
+ "mse_mean": 10.762577788346249,
+ "mse_trim": 9.352186131424027,
+ "mse_med": 3.3149681091308594,
+ "nll_max": 36.98292922973633,
+ "argmax": 0
+}

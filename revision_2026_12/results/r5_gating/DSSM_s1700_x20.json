@@ -1,0 +1,16 @@
+{
+ "ckpt": "/home/user/r3/ckpt/s1700_DSSM",
+ "gate": 0.0,
+ "xgate": 20.0,
+ "steps": 21027,
+ "gated_updates": 0,
+ "xgated_steps": 3,
+ "nll_mean": 3.0286321786737265,
+ "nll_trim": 2.9829627873718083,
+ "nll_med": 3.0977108478546143,
+ "mse_mean": 57.98880782012367,
+ "mse_trim": 53.24720180698075,
+ "mse_med": 20.97502326965332,
+ "nll_max": 64.69345092773438,
+ "argmax": 0
+}

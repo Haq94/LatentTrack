@@ -1,0 +1,16 @@
+{
+ "ckpt": "/home/user/r3/ckpt/s2400_DSSM",
+ "gate": 0.0,
+ "xgate": 20.0,
+ "steps": 21027,
+ "gated_updates": 0,
+ "xgated_steps": 3,
+ "nll_mean": 2.9618656985309704,
+ "nll_trim": 2.8945469393329075,
+ "nll_med": 2.9471750259399414,
+ "mse_mean": 44.65329527766171,
+ "mse_trim": 40.723843722986985,
+ "mse_med": 14.421586990356445,
+ "nll_max": 53.16504669189453,
+ "argmax": 0
+}

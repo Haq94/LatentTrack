@@ -1,0 +1,16 @@
+{
+ "ckpt": "/home/user/r3/ckpt/s2300_LTS",
+ "gate": 10.83,
+ "xgate": 0.0,
+ "steps": 21027,
+ "gated_updates": 1600,
+ "xgated_steps": 0,
+ "nll_mean": 15.638560950707884,
+ "nll_trim": 4.970217002058325,
+ "nll_med": 2.3568525314331055,
+ "mse_mean": 24059.251852614158,
+ "mse_trim": 19.00534660396428,
+ "mse_med": 2.390152931213379,
+ "nll_max": 75640.28125,
+ "argmax": 8200
+}

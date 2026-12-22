@@ -1,0 +1,9 @@
+DSSM  g0      n=5 nll_mean 3.039  nll_trim 2.944  nll_med 2.985  mse_mean 66.09  mse_trim 46.91  mse_med 16.22   seeds s1700,s2000,s2100,s2300,s2400
+DSSM  x20     n=5 nll_mean 3.011  nll_trim 2.943  nll_med 2.985  mse_mean 51.38  mse_trim 46.87  mse_med 16.22   seeds s1700,s2000,s2100,s2300,s2400
+LTS   g0      n=5 nll_mean 5.967  nll_trim 2.545  nll_med 2.411  mse_mean 1.006e+04  mse_trim 9.43  mse_med 3.669   seeds s1700,s2000,s2100,s2300,s2400
+LTS   g10.83  n=1 nll_mean 15.64  nll_trim 4.97  nll_med 2.357  mse_mean 2.406e+04  mse_trim 19.01  mse_med 2.39   seeds s2300
+LTS   x20     n=5 nll_mean 2.568  nll_trim 2.545  nll_med 2.411  mse_mean 10.44  mse_trim 9.421  mse_med 3.67   seeds s1700,s2000,s2100,s2300,s2400
+LTU   g0      n=5 nll_mean 14.59  nll_trim 2.646  nll_med 2.611  mse_mean 3.352e+04  mse_trim 6.289  mse_med 2.371   seeds s1700,s2000,s2100,s2300,s2400
+LTU   g10.83  n=1 nll_mean 3.211e+10  nll_trim 3.282  nll_med 2.654  mse_mean 2.546e+04  mse_trim 27.27  mse_med 5.399   seeds s2300
+LTU   g6.63   n=1 nll_mean 3.211e+10  nll_trim 3.304  nll_med 2.656  mse_mean 2.546e+04  mse_trim 27.79  mse_med 5.467   seeds s2300
+LTU   x20     n=5 nll_mean 2.669  nll_trim 2.646  nll_med 2.611  mse_mean 7.828  mse_trim 6.275  mse_med 2.37   seeds s1700,s2000,s2100,s2300,s2400

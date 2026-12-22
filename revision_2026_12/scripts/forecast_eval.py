@@ -22,6 +22,7 @@ ap.add_argument("--H", type=int, default=24)
 ap.add_argument("--horizons", default="1,6,24")
 ap.add_argument("--stride", type=int, default=6)
 ap.add_argument("--K", type=int, default=100)
+ap.add_argument("--mode", default="latent", choices=["latent", "pseudo_obs"], help="latent: LT h-step predictive (transition iterated, no observations); pseudo_obs: old rollout feeding sampled y back")
 a = ap.parse_args()
 hs = [int(v) for v in a.horizons.split(",")]
 if a.src == "jena":
@@ -61,6 +62,23 @@ with torch.no_grad():
         if oi < len(origins) and s == origins[oi]:
             oi += 1
             hk = rep_state(h, a.K); xk = X[s].reshape(1, 1, -1).repeat(a.K, 1, 1)
+            if a.mode == "latent":
+                # p(y_{s+j-1} | data to s-1) = E_{z_{s-1} ~ q(.|h_{s-1})} E_{z_s..z_{s+j-1} ~ prod p(z_i | h_{s-1}, z_{i-1})} N(y; f_{theta(z)}(x_s))
+                assert getattr(model, "structured", False), "latent mode needs LT-Structured"
+                hb = h.squeeze(0) if h.dim() == 3 else h
+                hb = hb.expand(a.K, -1)
+                z = model.posterior_dist(h).rsample((a.K,)).reshape(a.K, -1)
+                for j in range(1, a.H + 1):
+                    m_t, lv_t = model.transition(hb, z); z = m_t + torch.exp(0.5 * lv_t) * torch.randn_like(m_t)
+                    if j in res:
+                        theta = model.hyper(z); xr = X[s].reshape(1, -1).expand(a.K, -1)
+                        mu, lv = (model._apply_lt_head if model.lt_head_only else model._apply_lt_full)(xr, theta)
+                        mu = mu.reshape(a.K); var = lv.exp().reshape(a.K).clamp_min(1e-12)
+                        y = Y[s + j - 1].reshape(()); m = mu.mean(); vt = var.mean() + mu.var(unbiased=False)
+                        lp = -0.5 * (torch.log(2 * math.pi * var) + (y - mu) ** 2 / var)
+                        nll = -(torch.logsumexp(lp, 0) - math.log(a.K))
+                        for k, v in (("mean", m), ("var", vt), ("nll", nll), ("y", y)): res[j][k].append(float(v))
+                h = model.update_state(h, X[s].reshape(1, 1, -1), Y[s].reshape(1, 1, -1)); continue
             for j in range(1, a.H + 1):
                 mu, lv = model.predict(hk, xk, K=1)          # (1, K, 1)
                 mu = mu.reshape(a.K); var = lv.exp().reshape(a.K).clamp_min(1e-12)
