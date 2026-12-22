@@ -58,6 +58,9 @@ DATASETS = {
     "elec140d": dict(csv=DATA / "elec/elec_c140_diff.csv", target_col="y", drop_cols=["date"], x_dim=7, horizon=1, downsample=1),  # target = one-hour change in load
     "elec112": dict(csv=DATA / "elec/elec_c112.csv", target_col="y", drop_cols=["date"], x_dim=7,
                     horizon=1, downsample=1),
+    # Jena Climate with the -9999 sensor error code (wv, max. wv; all in the eval split) set to 0, as in the paper's Data section.
+    "jenac": dict(csv=DATA / "jena/jena_climate_clean.csv", target_col="T (degC)", drop_cols=["Date Time"], x_dim=13,
+                  horizon=6, downsample=6),
     "etth2l": dict(csv=DATA / "ett/ETTh2_lag8.csv", target_col="OT", drop_cols=["date"], x_dim=14,
                    horizon=1, downsample=1),
 }

@@ -1,0 +1,23 @@
+{
+ "fig_2_overlay__mean_truth_seed_100.png": "_fig_work/fig_main/_figs/overlay__mean_truth.png",
+ "fig_3a_rank_grid__nll__top3_seed_100.png": "_fig_work/fig_main/_figs/rank_grid__nll__top3.png",
+ "fig_3b_rank_grid__mse__top3_seed_100.png": "_fig_work/fig_main/_figs/rank_grid__mse__top3.png",
+ "full_overlay__mean_truth.png": "_fig_work/full/_figs/overlay__mean_truth.png",
+ "full_overlay__mean_truth_clip.png": "_fig_work/full_clip/_figs/overlay__mean_truth.png",
+ "full_overlay__var_ale_db.png": "_fig_work/full/_figs/overlay__var_ale.png",
+ "full_overlay__var_epi_db.png": "_fig_work/full/_figs/overlay__var_epi.png",
+ "full_overlay__var_tot_db.png": "_fig_work/full/_figs/overlay__var_tot.png",
+ "full_overlay__mse_pt_db.png": "_fig_work/full/_figs/overlay__mse_pt.png",
+ "full_overlay__nll_pt.png": "_fig_work/full/_figs/overlay__nll_pt.png",
+ "full_overlay__nll_pt_clip.png": "_fig_work/full_clip/_figs/overlay__nll_pt.png",
+ "lt_comp_overlay__mean_truth.png": "_fig_work/lt_comp/_figs/overlay__mean_truth.png",
+ "lt_comp_overlay__mean_truth_clip.png": "_fig_work/lt_comp_clip/_figs/overlay__mean_truth.png",
+ "lt_comp_overlay__var_ale_db.png": "_fig_work/lt_comp/_figs/overlay__var_ale.png",
+ "lt_comp_overlay__var_epi_db.png": "_fig_work/lt_comp/_figs/overlay__var_epi.png",
+ "lt_comp_overlay__var_tot_db.png": "_fig_work/lt_comp/_figs/overlay__var_tot.png",
+ "lt_comp_overlay__mse_pt_db.png": "_fig_work/lt_comp/_figs/overlay__mse_pt.png",
+ "lt_comp_overlay__nll_pt.png": "_fig_work/lt_comp/_figs/overlay__nll_pt.png",
+ "lt_comp_overlay__nll_pt_clip.png": "_fig_work/lt_comp_clip/_figs/overlay__nll_pt.png",
+ "calib__mse_given_var.png": "_fig_work/all/_figs/calib__mse_given_var.png",
+ "calib__pit_hist.png": "_fig_work/all/_figs/calib__pit_hist.png"
+}

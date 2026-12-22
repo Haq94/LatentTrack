@@ -1,0 +1,6 @@
+{
+  "rep_model": "LT-Structured",
+  "rep_metric": "nll_set",
+  "rep_seed": 100,
+  "rep_seed_dir": "/home/user/r3/lt/clean_tree/seed_100"
+}

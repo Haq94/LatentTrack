@@ -176,6 +176,8 @@ within MC noise of the earlier rollout.
 
 ## 6. Inference-only gating on the Jena checkpoints (5 seeds: 1700, 2000, 2100, 2300, 2400)
 
+Superseded by section 7: the spike comes from a sensor error code in the inputs, which is now removed in the data, so gating is not used in the paper. Kept for the record.
+
 The Jena mean-NLL spike comes from three consecutive hours where a wind-speed sensor in the inputs
 reads -9999 (standardised value about -6,500). `gating_eval.py` replays the paper's evaluation
 exactly (no-gate rerun reproduces the paper) and adds:
@@ -193,3 +195,52 @@ exactly (no-gate rerun reproduces the paper) and adds:
 
 With the same input gate applied to every model, LT-S and LT-U beat DSSM on the untrimmed means as
 well as the trimmed and median statistics.
+
+## 7. Jena with the sensor error code removed: all 25 seeds (Dec 22)
+
+The two wind-speed inputs (`wv (m/s)`, `max. wv (m/s)`) contain the error code
+-9999 in 18 and 20 raw records, all in the evaluation split (hourly steps
+8199 to 8201); no training record has it. These values are set to 0 before
+standardisation (training statistics unchanged), and the paper's 175
+checkpoints (25 seeds x 7 models) are re-scored with the repo's evaluation code.
+No retraining. Script: `reproduce_jena.py` in the repo root.
+
+25-seed summary (median over seeds of per-seed statistics; full table in
+`results/r7_jena_clean_25/jena25_summary.txt`):
+
+| Model | NLL trim | MSE trim | CRPS trim | Cov90 | runs with peak NLL > 1e6 |
+|---|---|---|---|---|---|
+| LT-Structured | 2.48 | 6.29 | 1.63 | 0.969 | 0 of 25 |
+| LT-Unstructured | 2.58 | 6.22 | 1.80 | 0.974 | 0 of 25 |
+| DSSM | 3.01 | 54.2 | 3.61 | 0.927 | 0 of 25 |
+| VRNN | 3.54 | 94.4 | 5.39 | 0.978 | 0 of 25 |
+| MC-Dropout | 12.4 | 111 | 7.45 | 0.408 | 0 of 25 |
+| Deep Ensembles | 33.5 | 142 | 8.84 | 0.298 | 0 of 25 |
+| BBB | 17.4 | 124 | 8.16 | 0.302 | 0 of 25 |
+| Static MLP (3 seeds) | 1.48 | 0.932 | 0.547 | 0.813 | |
+| Online SGD MLP (3 seeds) | 1.56 | 0.745 | 0.474 | 0.746 | |
+| Online Adam MLP (3 seeds) | 2.94 | 1.02 | 0.592 | 0.559 | |
+| Gaussian persistence | 1.34 | 0.836 | 0.503 | 0.907 | |
+
+- For every one of the 25 seeds, an LT variant has the best value among the
+  paper's 7 models in all 8 columns of the paper's table (mean, trimmed mean,
+  median, trimmed median of NLL and MSE).
+- No run of any model has a peak NLL above 1e6 (the original submission had
+  3, 1, 9 and 9 of 25 for LT-S, LT-U, VRNN and DSSM).
+- Representative seed (paper rule: LT-Structured run with temporal mean NLL
+  closest to the median over seeds) is now seed 100.
+- The MLP baselines (scripts/ogd.py, `--ds jenac --lags 0`, same 13 inputs) and
+  persistence beat all of the paper's models on MSE and NLL. Those MLPs
+  standardise the target; the paper's models use the raw target.
+
+Files: `results/r7_jena_clean_25/` (summary, per-run scalars, all per-seed
+temporal tables, the representative-seed table, regenerated figures under the
+paper's names, multi-seed tables from `utils/gen_multi_seed_figs.py`, MLP
+summaries). The multi-step forecast table (section 5) is still on the raw
+inputs of seed 2300.
+
+Reviewer package: `checkpoints/jena_climate/` (all 175 checkpoints, 47 MB,
+SHA-256 manifest), `reproduce_jena.py` (train / eval / report /
+check-configs), `legacy/main.py` (the original launcher, unchanged). What was
+checked about equivalence with the original runs:
+`results/r7_reproduce/equivalence.md`.
