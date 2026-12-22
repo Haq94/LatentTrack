@@ -1,0 +1,33 @@
+jena [{m}_s*] median across seeds [min,max]
+LT_structured    n=1 crps_mean 2.39 [2.39,2.39]  crps_trim 1.48 [1.48,1.48]  crps_med 1.15 [1.15,1.15]  cov90 0.934 [0.934,0.934]  width90_med 11.1 [11.1,11.1]
+LT_unstructured  n=1 crps_mean 3.62 [3.62,3.62]  crps_trim 2.27 [2.27,2.27]  crps_med 1.67 [1.67,1.67]  cov90 0.97 [0.97,0.97]  width90_med 13 [13,13]
+DSSM             n=1 crps_mean 3.37 [3.37,3.37]  crps_trim 3.21 [3.21,3.21]  crps_med 2.45 [2.45,2.45]  cov90 0.945 [0.945,0.945]  width90_med 16.4 [16.4,16.4]
+Gaussian persistence (online var) crps_mean 0.534  crps_trim 0.503  crps_med 0.329  cov90 0.907  width90_med 3.31  nll_mean 1.42  nll_trim 1.34  nll_med 1.05
+
+elec140 [{m}_ep16_wu575_s*] median across seeds [min,max]
+LT_structured    n=5 crps_mean 0.446 [0.43,0.842]  crps_trim 0.426 [0.41,0.799]  crps_med 0.327 [0.302,0.594]  cov90 0.925 [0.865,0.961]  width90_med 3.16 [2.74,5.19]
+LT_unstructured  n=5 crps_mean 0.5 [0.416,0.609]  crps_trim 0.479 [0.399,0.587]  crps_med 0.38 [0.316,0.448]  cov90 0.959 [0.917,0.96]  width90_med 3.59 [2.96,4.08]
+DSSM             n=5 crps_mean 0.5 [0.442,0.551]  crps_trim 0.479 [0.423,0.527]  crps_med 0.292 [0.257,0.314]  cov90 0.773 [0.747,0.792]  width90_med 2.1 [1.61,2.38]
+OGD-SGD-x        n=5 crps_mean 0.361 [0.359,0.365]  crps_trim 0.343 [0.34,0.347]  crps_med 0.229 [0.224,0.233]  cov90 0.693 [0.682,0.701]  width90_med 1.15 [1.11,1.22]
+OGD-Adam-x       n=5 crps_mean 0.351 [0.347,0.352]  crps_trim 0.332 [0.327,0.333]  crps_med 0.212 [0.207,0.215]  cov90 0.613 [0.61,0.619]  width90_med 0.871 [0.845,0.874]
+Static-MLP-x     n=5 crps_mean 0.363 [0.356,0.369]  crps_trim 0.347 [0.34,0.353]  crps_med 0.259 [0.248,0.262]  cov90 0.906 [0.89,0.91]  width90_med 2.08 [1.98,2.13]
+Gaussian persistence (online var) crps_mean 0.378  crps_trim 0.36  crps_med 0.235  cov90 0.892  width90_med 2.26  nll_mean 1.06  nll_trim 0.987  nll_med 0.674
+
+etth2c [{m}_ep24_wu575_s*] median across seeds [min,max]
+LT_structured    n=5 crps_mean 4.81 [3.08,5.27]  crps_trim 4.77 [3.03,5.21]  crps_med 4.95 [2.76,5.04]  cov90 0.995 [0.704,1]  width90_med 67.2 [12.2,68.1]
+LT_unstructured  n=5 crps_mean 4.49 [3.16,5.17]  crps_trim 4.46 [3.08,5.13]  crps_med 4.86 [2.57,4.94]  cov90 0.985 [0.879,1]  width90_med 66.9 [19.5,67.3]
+DSSM             n=5 crps_mean 6.91 [6.4,8.17]  crps_trim 6.74 [6.24,7.98]  crps_med 4.95 [4.47,6.05]  cov90 0.978 [0.969,0.99]  width90_med 41.2 [36,49.7]
+OGD-SGD-x        n=5 crps_mean 0.789 [0.746,0.873]  crps_trim 0.754 [0.713,0.834]  crps_med 0.443 [0.419,0.487]  cov90 0.71 [0.688,0.791]  width90_med 2.77 [2.42,3.13]
+OGD-Adam-x       n=5 crps_mean 1.08 [1.04,1.39]  crps_trim 1.04 [0.992,1.33]  crps_med 0.628 [0.6,0.88]  cov90 0.543 [0.54,0.562]  width90_med 2.18 [2.09,2.95]
+Static-MLP-x     n=5 crps_mean 1.28 [1.17,1.82]  crps_trim 1.25 [1.14,1.79]  crps_med 1.06 [0.958,1.64]  cov90 0.502 [0.35,0.702]  width90_med 3.25 [2.73,4.23]
+Gaussian persistence (online var) crps_mean 0.692  crps_trim 0.662  crps_med 0.425  cov90 0.886  width90_med 4.13  nll_mean 1.67  nll_trim 1.61  nll_med 1.28
+
+etth2c [{m}_ystd_ep24_wu575_s*] median across seeds [min,max]
+LT_structured    n=5 crps_mean 3.06 [2.35,4.22]  crps_trim 2.98 [2.27,4.12]  crps_med 2.08 [1.57,3.28]  cov90 0.781 [0.696,0.915]  width90_med 13.5 [11,15.2]
+LT_unstructured  n=5 crps_mean 2.14 [1.4,2.87]  crps_trim 2.08 [1.36,2.77]  crps_med 1.44 [1.1,1.74]  cov90 0.805 [0.772,0.974]  width90_med 11.1 [9.5,11.9]
+DSSM             n=5 crps_mean 2.13 [1.76,2.94]  crps_trim 2.08 [1.7,2.87]  crps_med 1.72 [1.12,2.32]  cov90 0.682 [0.591,0.829]  width90_med 7.64 [6.34,12.9]
+OGD-SGD-x        n=5 crps_mean 0.789 [0.746,0.873]  crps_trim 0.754 [0.713,0.834]  crps_med 0.443 [0.419,0.487]  cov90 0.71 [0.688,0.791]  width90_med 2.77 [2.42,3.13]
+OGD-Adam-x       n=5 crps_mean 1.08 [1.04,1.39]  crps_trim 1.04 [0.992,1.33]  crps_med 0.628 [0.6,0.88]  cov90 0.543 [0.54,0.562]  width90_med 2.18 [2.09,2.95]
+Static-MLP-x     n=5 crps_mean 1.28 [1.17,1.82]  crps_trim 1.25 [1.14,1.79]  crps_med 1.06 [0.958,1.64]  cov90 0.502 [0.35,0.702]  width90_med 3.25 [2.73,4.23]
+Gaussian persistence (online var) crps_mean 0.692  crps_trim 0.662  crps_med 0.425  cov90 0.886  width90_med 4.13  nll_mean 1.67  nll_trim 1.61  nll_med 1.28
+

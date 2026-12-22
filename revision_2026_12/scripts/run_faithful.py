@@ -55,6 +55,7 @@ DATASETS = {
     "elec140": dict(csv=DATA / "elec/elec_c140.csv", target_col="y", drop_cols=["date"], x_dim=7,
                     horizon=1, downsample=1),
     # Second Electricity client for robustness: client 112 (75th-percentile mean load), same construction, 100 kW units.
+    "elec140d": dict(csv=DATA / "elec/elec_c140_diff.csv", target_col="y", drop_cols=["date"], x_dim=7, horizon=1, downsample=1),  # target = one-hour change in load
     "elec112": dict(csv=DATA / "elec/elec_c112.csv", target_col="y", drop_cols=["date"], x_dim=7,
                     horizon=1, downsample=1),
     "etth2l": dict(csv=DATA / "ett/ETTh2_lag8.csv", target_col="OT", drop_cols=["date"], x_dim=14,
