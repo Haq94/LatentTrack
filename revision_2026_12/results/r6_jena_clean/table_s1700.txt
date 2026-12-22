@@ -1,0 +1,16 @@
+NLL   mean / trim mean / median / trim median / %rank1 / %rank<=2
+  LT (Structured)    2.877  2.847  2.784  2.773  30.0  55.1
+  LT (Unstructured)  2.795  2.777  2.772  2.763  36.1  76.9
+  DSSM               3.028  2.983  3.096  3.084  20.9  41.1
+  VRNN               3.481  3.462  3.336  3.324  2.4  5.4
+  MC-Dropout         11.93  11.41  4.754  4.679  3.8  8.6
+  Deep Ensembles     34.99  33.47  12.18  11.62  0.1  2.5
+  BBB                17.59  17.02  8.293  7.932  6.7  10.5
+MSE   mean / trim mean / median / trim median / %rank1 / %rank<=2
+  LT (Structured)    10.45  9.437  4.486  4.39  24.7  67.9
+  LT (Unstructured)  6.233  5.328  2.267  2.215  51.7  79.9
+  DSSM               57.99  53.25  20.96  20.37  9.4  24.1
+  VRNN               94.51  88.37  43.1  41.94  3.2  6.9
+  MC-Dropout         116.1  110.2  63.15  61.71  6.1  10.3
+  Deep Ensembles     149.2  141.2  78.35  76.31  2.1  4.6
+  BBB                130.4  123.7  69.29  67.79  2.8  6.2
