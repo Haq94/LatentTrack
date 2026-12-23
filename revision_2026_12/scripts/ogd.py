@@ -102,6 +102,7 @@ def main():
     ap.add_argument("--raw_y", action="store_true", help="do not standardise the target (as the paper's models)")
     ap.add_argument("--head", action="store_true", help="online steps update only the output layer")
     ap.add_argument("--inner", type=int, default=1, help="gradient steps per revealed point")
+    ap.add_argument("--hidden", type=int, default=0, help="override the MLP width (e.g. 9 = LT-Structured's generated predictor, 236 weights)")
     ap.add_argument("--families", default="sgd,adam", help="online optimisers to select over")
     args = ap.parse_args()
     global LAGS
@@ -110,7 +111,7 @@ def main():
     INNER = args.inner; FAMS = set(args.families.split(","))
     torch.set_num_threads(1)
 
-    variant = f"L{args.lags}" + ("_head" if args.head else "") + ("_rawy" if args.raw_y else "") + (f"_in{args.inner}" if args.inner > 1 else "")
+    variant = f"L{args.lags}" + ("_head" if args.head else "") + ("_rawy" if args.raw_y else "") + (f"_in{args.inner}" if args.inner > 1 else "") + (f"_h{args.hidden}" if args.hidden else "")
     cfg_dir = write_configs(args.ds, args.seed, HERE / "configs" / args.ds / f"OGD_{variant}_s{args.seed}")  # one folder per variant: parallel runs must not share it
     tr = FaithfulTrainer(config_path=cfg_dir, model_list=["DSSM"], auto_gen=False, save_dir=None, data_set=args.ds)
     cfg = tr.run_cfgs["DSSM"]  # only used for the shared data/train/eval fields
@@ -132,7 +133,7 @@ def main():
     tt = lambda a: torch.tensor(a, dtype=torch.float32)  # noqa: E731
 
     din = X_all.shape[1]
-    H = width_for(19701, din)
+    H = args.hidden if args.hidden else width_for(19701, din)
 
     def fresh():
         _seed_all(args.seed)
@@ -208,6 +209,7 @@ def main():
         if args.head and name != "static": tag += "-head"
         if args.raw_y: tag += "-rawy"
         if args.inner > 1: tag += f"-in{args.inner}"
+        if args.hidden: tag += f"-h{args.hidden}"
         if args.inner > 1 and name == "static": continue  # identical to the inner=1 static run
         if args.head and name == "static": continue  # identical to the full-model static run
         out_dir = res_root / f"{tag}_s{args.seed}"
