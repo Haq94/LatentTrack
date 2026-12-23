@@ -22,12 +22,23 @@ ap.add_argument("--H", type=int, default=24)
 ap.add_argument("--horizons", default="1,6,24")
 ap.add_argument("--stride", type=int, default=6)
 ap.add_argument("--K", type=int, default=100)
+ap.add_argument("--clean", action="store_true", help="Jena: set the -9999 wind error codes to 0 before standardisation (inference only)")
 ap.add_argument("--mode", default="latent", choices=["latent", "pseudo_obs"], help="latent: LT h-step predictive (transition iterated, no observations); pseudo_obs: old rollout feeding sampled y back")
 a = ap.parse_args()
 hs = [int(v) for v in a.horizons.split(",")]
 if a.src == "jena":
     REPO = Path("/home/user/r3/lt_repo"); sys.path.insert(0, str(REPO)); import os; os.chdir(REPO)
     from training.trainer import Trainer as Tr
+    if a.clean:
+        import data.jena_climate as _jc
+        _oi = _jc.JenaClimate.__iter__
+        def _ci(self):  # same cleaning as eval_clean.py / reproduce_jena.py
+            m = torch.as_tensor(self.train_stats.mean); sd_ = torch.as_tensor(self.train_stats.std)
+            for b in _oi(self):
+                X_ = b[0]; bad = (X_ * sd_ + m) <= -9000
+                if bad.any(): X_ = torch.where(bad, (0 - m) / sd_, X_).to(X_.dtype); _ci.n += int(bad.sum())
+                yield (X_,) + tuple(b[1:])
+        _ci.n = 0; _jc.JenaClimate.__iter__ = _ci
 else:
     sys.path.insert(0, "/home/user/campaign/code/lt_faithful")
     from run_faithful import FaithfulTrainer as Tr  # noqa
@@ -46,7 +57,7 @@ ds = tr._make_dataset(cfg, split="eval", T=float("inf"), seed=int(cfg.seed_eval)
 X, Y = [], []
 for b in ds:
     X.append(torch.as_tensor(b[0]).to(dt).reshape(1, -1)); Y.append(torch.as_tensor(b[1]).to(dt).reshape(1, -1))
-T = len(Y); print("steps", T, flush=True)
+T = len(Y); print("steps", T, "cleaned", getattr(getattr(sys.modules.get("data.jena_climate"), "JenaClimate", None).__iter__, "n", None) if a.src == "jena" else "", flush=True)
 torch.manual_seed(int(cfg.seed_eval)); np.random.seed(int(cfg.seed_eval))
 
 def rep_state(h, K):

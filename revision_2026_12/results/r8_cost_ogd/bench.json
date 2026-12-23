@@ -1,0 +1,120 @@
+{
+ "LT-Structured K=100": {
+  "sec_per_step": 0.002006736139333346,
+  "steps_per_sec": 498.3216180739178,
+  "flops_per_step": 1026494.0,
+  "params": 20709,
+  "params_updated_per_step": 0,
+  "K": 100
+ },
+ "LT-Unstructured K=100": {
+  "sec_per_step": 0.0021211329806666676,
+  "steps_per_sec": 471.44616066725905,
+  "flops_per_step": 966398.0,
+  "params": 21888,
+  "params_updated_per_step": 0,
+  "K": 100
+ },
+ "DSSM K=100": {
+  "sec_per_step": 0.0016889028403333365,
+  "steps_per_sec": 592.1003719803274,
+  "flops_per_step": 384816.0,
+  "params": 22262,
+  "params_updated_per_step": 0,
+  "K": 100
+ },
+ "LT-Structured K=1": {
+  "sec_per_step": 0.00152640336933329,
+  "steps_per_sec": 655.1348222172655,
+  "flops_per_step": 40454.0,
+  "params": 20709,
+  "params_updated_per_step": 0,
+  "K": 1
+ },
+ "LT-Unstructured K=1": {
+  "sec_per_step": 0.0016114701780000663,
+  "steps_per_sec": 620.5513534486016,
+  "flops_per_step": 40748.0,
+  "params": 21888,
+  "params_updated_per_step": 0,
+  "K": 1
+ },
+ "DSSM K=1": {
+  "sec_per_step": 0.0012364226299999548,
+  "steps_per_sec": 808.7849378816663,
+  "flops_per_step": 40296.0,
+  "params": 22262,
+  "params_updated_per_step": 0,
+  "K": 1
+ },
+ "Static MLP (x)": {
+  "sec_per_step": 5.216499433337655e-05,
+  "steps_per_sec": 19169.94361408707,
+  "flops_per_step": 38808.0,
+  "params": 19670,
+  "params_updated_per_step": 0
+ },
+ "Online SGD all weights (x)": {
+  "sec_per_step": 0.0011301795906667092,
+  "steps_per_sec": 884.8151287266528,
+  "flops_per_step": 112992.0,
+  "params": 19670,
+  "params_updated_per_step": 19670
+ },
+ "Online SGD output layer (x)": {
+  "sec_per_step": 0.0005674125220000405,
+  "steps_per_sec": 1762.3862026787074,
+  "flops_per_step": 39336.0,
+  "params": 19670,
+  "params_updated_per_step": 266
+ },
+ "Online ADAM all weights (x)": {
+  "sec_per_step": 0.002069334253999993,
+  "steps_per_sec": 483.2472076789985,
+  "flops_per_step": 112992.0,
+  "params": 19670,
+  "params_updated_per_step": 19670
+ },
+ "Online ADAM output layer (x)": {
+  "sec_per_step": 0.0006473176503333586,
+  "steps_per_sec": 1544.8366029954775,
+  "flops_per_step": 39336.0,
+  "params": 19670,
+  "params_updated_per_step": 266
+ },
+ "Static MLP (x+8 lags)": {
+  "sec_per_step": 4.2143048333324864e-05,
+  "steps_per_sec": 23728.705908757056,
+  "flops_per_step": 38656.0,
+  "params": 19586,
+  "params_updated_per_step": 0
+ },
+ "Online SGD all weights (x+8 lags)": {
+  "sec_per_step": 0.0006187940746666906,
+  "steps_per_sec": 1616.0465022853418,
+  "flops_per_step": 110592.0,
+  "params": 19586,
+  "params_updated_per_step": 19586
+ },
+ "Online SGD output layer (x+8 lags)": {
+  "sec_per_step": 0.0005109441913333892,
+  "steps_per_sec": 1957.160912995885,
+  "flops_per_step": 39168.0,
+  "params": 19586,
+  "params_updated_per_step": 258
+ },
+ "Online ADAM all weights (x+8 lags)": {
+  "sec_per_step": 0.001167452047333351,
+  "steps_per_sec": 856.5662309506941,
+  "flops_per_step": 110592.0,
+  "params": 19586,
+  "params_updated_per_step": 19586
+ },
+ "Online ADAM output layer (x+8 lags)": {
+  "sec_per_step": 0.0006569690410000627,
+  "steps_per_sec": 1522.1417412268968,
+  "flops_per_step": 39168.0,
+  "params": 19586,
+  "params_updated_per_step": 258
+ }
+}

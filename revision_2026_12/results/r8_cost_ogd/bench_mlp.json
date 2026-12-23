@@ -1,0 +1,72 @@
+{
+ "Static MLP (x)": {
+  "sec_per_step": 4.3849491500054685e-05,
+  "steps_per_sec": 22805.28156178853,
+  "flops_per_step": 38808.0,
+  "params": 19670,
+  "params_updated_per_step": 0
+ },
+ "Online SGD all weights (x)": {
+  "sec_per_step": 0.0006421594790000426,
+  "steps_per_sec": 1557.2455639168936,
+  "flops_per_step": 112992.0,
+  "params": 19670,
+  "params_updated_per_step": 19670
+ },
+ "Online SGD output layer (x)": {
+  "sec_per_step": 0.0006162028345000863,
+  "steps_per_sec": 1622.8422590936004,
+  "flops_per_step": 39336.0,
+  "params": 19670,
+  "params_updated_per_step": 266
+ },
+ "Online ADAM all weights (x)": {
+  "sec_per_step": 0.0012358068400000093,
+  "steps_per_sec": 809.1879472037818,
+  "flops_per_step": 112992.0,
+  "params": 19670,
+  "params_updated_per_step": 19670
+ },
+ "Online ADAM output layer (x)": {
+  "sec_per_step": 0.0006086230859999659,
+  "steps_per_sec": 1643.0530208314444,
+  "flops_per_step": 39336.0,
+  "params": 19670,
+  "params_updated_per_step": 266
+ },
+ "Static MLP (x+8 lags)": {
+  "sec_per_step": 4.378197549999641e-05,
+  "steps_per_sec": 22840.44949045486,
+  "flops_per_step": 38656.0,
+  "params": 19586,
+  "params_updated_per_step": 0
+ },
+ "Online SGD all weights (x+8 lags)": {
+  "sec_per_step": 0.0006454752475000305,
+  "steps_per_sec": 1549.2460847616821,
+  "flops_per_step": 110592.0,
+  "params": 19586,
+  "params_updated_per_step": 19586
+ },
+ "Online SGD output layer (x+8 lags)": {
+  "sec_per_step": 0.00048724455000001397,
+  "steps_per_sec": 2052.3574866049735,
+  "flops_per_step": 39168.0,
+  "params": 19586,
+  "params_updated_per_step": 258
+ },
+ "Online ADAM all weights (x+8 lags)": {
+  "sec_per_step": 0.0011358358894999583,
+  "steps_per_sec": 880.4088770607884,
+  "flops_per_step": 110592.0,
+  "params": 19586,
+  "params_updated_per_step": 19586
+ },
+ "Online ADAM output layer (x+8 lags)": {
+  "sec_per_step": 0.0007100079714999765,
+  "steps_per_sec": 1408.434891072252,
+  "flops_per_step": 39168.0,
+  "params": 19586,
+  "params_updated_per_step": 258
+ }
+}

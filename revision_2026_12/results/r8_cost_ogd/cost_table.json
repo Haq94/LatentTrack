@@ -1,0 +1,102 @@
+{
+ "LT-Structured": {
+  "ms": 0.9429166349999605,
+  "kflop": 1026.494,
+  "ms_K1": 0.3727733765000494,
+  "kflop_K1": 40.454,
+  "params_updated": 0,
+  "nll_trim": 2.4827072620391846,
+  "mse_trim": 6.293087482452393,
+  "seeds": 25
+ },
+ "LT-Unstructured": {
+  "ms": 0.47851478799998404,
+  "kflop": 966.398,
+  "ms_K1": 0.3995368785000437,
+  "kflop_K1": 40.748,
+  "params_updated": 0,
+  "nll_trim": 2.5839521884918213,
+  "mse_trim": 6.223560333251953,
+  "seeds": 25
+ },
+ "DSSM": {
+  "ms": 0.628950032500029,
+  "kflop": 384.816,
+  "ms_K1": 0.1713359750000336,
+  "kflop_K1": 40.296,
+  "params_updated": 0,
+  "nll_trim": 3.0089399814605713,
+  "mse_trim": 54.2413215637207,
+  "seeds": 25
+ },
+ "Static MLP": {
+  "ms": 0.04384949150005468,
+  "kflop": 38.808,
+  "ms_K1": null,
+  "kflop_K1": null,
+  "params_updated": 0,
+  "nll_trim": 1.4784340294222902,
+  "mse_trim": 0.9554392148076385,
+  "seeds": 5
+ },
+ "Online SGD, all weights": {
+  "ms": 0.6421594790000427,
+  "kflop": 112.992,
+  "ms_K1": null,
+  "kflop_K1": null,
+  "params_updated": 19670,
+  "nll_trim": 1.546483533586293,
+  "mse_trim": 0.7453433174337638,
+  "seeds": 5
+ },
+ "Online SGD, output layer": {
+  "ms": 0.6162028345000863,
+  "kflop": 39.336,
+  "ms_K1": null,
+  "kflop_K1": null,
+  "params_updated": 266,
+  "nll_trim": 1.528405163728978,
+  "mse_trim": 0.7508791392921292,
+  "seeds": 3
+ },
+ "Online Adam, all weights": {
+  "ms": 1.2358068400000093,
+  "kflop": 112.992,
+  "ms_K1": null,
+  "kflop_K1": null,
+  "params_updated": 19670,
+  "nll_trim": 2.9161610645270306,
+  "mse_trim": 1.0188680320526542,
+  "seeds": 5
+ },
+ "Online Adam, output layer": {
+  "ms": 0.608623085999966,
+  "kflop": 39.336,
+  "ms_K1": null,
+  "kflop_K1": null,
+  "params_updated": 266,
+  "nll_trim": 3.5816514697282633,
+  "mse_trim": 0.8020765322470681,
+  "seeds": 3
+ },
+ "Online SGD, all weights, 8 lags": {
+  "ms": 0.6454752475000305,
+  "kflop": 110.592,
+  "ms_K1": null,
+  "kflop_K1": null,
+  "params_updated": 19586,
+  "nll_trim": 1.3453304509149118,
+  "mse_trim": 0.46242885334905454,
+  "seeds": 3
+ },
+ "Online Adam, all weights, 8 lags": {
+  "ms": 1.1358358894999583,
+  "kflop": 110.592,
+  "ms_K1": null,
+  "kflop_K1": null,
+  "params_updated": 19586,
+  "nll_trim": 2.8111896285061286,
+  "mse_trim": 0.557692336747165,
+  "seeds": 3
+ }
+}

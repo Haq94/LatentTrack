@@ -1,0 +1,32 @@
+{
+ "s2300_LTS K=100": {
+  "sec_per_step": 0.0009429166349999605,
+  "steps_per_sec": 1060.5391429964982,
+  "flops_per_step": 1026494.0
+ },
+ "s2300_LTS K=1": {
+  "sec_per_step": 0.00037277337650004936,
+  "steps_per_sec": 2682.595010912394,
+  "flops_per_step": 40454.0
+ },
+ "s2300_LTU K=100": {
+  "sec_per_step": 0.00047851478799998404,
+  "steps_per_sec": 2089.799573759533,
+  "flops_per_step": 966398.0
+ },
+ "s2300_LTU K=1": {
+  "sec_per_step": 0.00039953687850004374,
+  "steps_per_sec": 2502.89786453315,
+  "flops_per_step": 40748.0
+ },
+ "s2300_DSSM K=100": {
+  "sec_per_step": 0.000628950032500029,
+  "steps_per_sec": 1589.951424320745,
+  "flops_per_step": 384816.0
+ },
+ "s2300_DSSM K=1": {
+  "sec_per_step": 0.00017133597500003362,
+  "steps_per_sec": 5836.485886865288,
+  "flops_per_step": 40296.0
+ }
+}

@@ -77,7 +77,7 @@ def run_online(model, opt, X, Y):
             loss = nll(mu, lv, Y[t:t + 1]).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_([p for g in opt.param_groups for p in g["params"]], 1.0)
             opt.step()
     return mus, lvs
 
@@ -92,12 +92,15 @@ def main():
     ap.add_argument("--ds", required=True)
     ap.add_argument("--seed", type=int, required=True)
     ap.add_argument("--lags", type=int, default=8, help="0 = same inputs as LT/DSSM (x only)")
+    ap.add_argument("--raw_y", action="store_true", help="do not standardise the target (as the paper's models)")
+    ap.add_argument("--head", action="store_true", help="online steps update only the output layer")
     args = ap.parse_args()
     global LAGS
     LAGS = args.lags
     torch.set_num_threads(1)
 
-    cfg_dir = write_configs(args.ds, args.seed, HERE / "configs" / args.ds / f"OGD_s{args.seed}")
+    variant = f"L{args.lags}" + ("_head" if args.head else "") + ("_rawy" if args.raw_y else "")
+    cfg_dir = write_configs(args.ds, args.seed, HERE / "configs" / args.ds / f"OGD_{variant}_s{args.seed}")  # one folder per variant: parallel runs must not share it
     tr = FaithfulTrainer(config_path=cfg_dir, model_list=["DSSM"], auto_gen=False, save_dir=None, data_set=args.ds)
     cfg = tr.run_cfgs["DSSM"]  # only used for the shared data/train/eval fields
     xs_tr, ys_tr = tr.materialize_stream(cfg, T=float("inf"), seed=0, split="train")
@@ -106,7 +109,7 @@ def main():
     xs_te, ys_te = xs_te[:, 0].double().numpy(), ys_te[:, 0, 0].double().numpy()
 
     n_fit = int(0.85 * len(ys_tr))
-    ym, ys = ys_tr[:n_fit].mean(), ys_tr[:n_fit].std()
+    ym, ys = (0.0, 1.0) if args.raw_y else (ys_tr[:n_fit].mean(), ys_tr[:n_fit].std())
     z = lambda v: (v - ym) / ys  # noqa: E731
     y_all = np.concatenate([z(ys_tr), z(ys_te)])
     lag_all = lagged(y_all, np.zeros(LAGS))
@@ -152,7 +155,10 @@ def main():
         m.load_state_dict(base_state)
         if opt_name == "static":
             return m, None
-        o = torch.optim.SGD(m.parameters(), lr=lr) if opt_name == "sgd" else torch.optim.Adam(m.parameters(), lr=lr)
+        ps = list(m[-1].parameters()) if args.head else list(m.parameters())
+        if args.head:
+            for q in m[:-1].parameters(): q.requires_grad_(False)
+        o = torch.optim.SGD(ps, lr=lr) if opt_name == "sgd" else torch.optim.Adam(ps, lr=lr)
         return m, o
 
     # ---------- 2) select online optimiser on validation ----------
@@ -170,7 +176,7 @@ def main():
 
     # ---------- 3) test: carry over through validation, then online on eval split ----------
     res_root = HERE / "results" / args.ds
-    summ = dict(ds=args.ds, seed=args.seed, hidden=H, din=din, lags=LAGS, val_trimmed_nll=val,
+    summ = dict(ds=args.ds, seed=args.seed, hidden=H, din=din, lags=LAGS, raw_y=bool(args.raw_y), head=bool(args.head), val_trimmed_nll=val,
                 params=sum(p.numel() for p in fresh().parameters()), pretrain_s=t_pre)
     for name, (o, lr) in best.items():
         m, op = make(o, lr)
@@ -188,6 +194,9 @@ def main():
             mean_T.append(float(mean.mean()))
             vtot_T.append(float(vtot.mean()))
         tag = {"static": "Static-MLP", "sgd": "OGD-SGD", "adam": "OGD-Adam"}[name] + ("-x" if LAGS == 0 else "")
+        if args.head and name != "static": tag += "-head"
+        if args.raw_y: tag += "-rawy"
+        if args.head and name == "static": continue  # identical to the full-model static run
         out_dir = res_root / f"{tag}_s{args.seed}"
         out_dir.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(out_dir / "test_metrics.npz",

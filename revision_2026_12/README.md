@@ -244,3 +244,29 @@ SHA-256 manifest), `reproduce_jena.py` (train / eval / report /
 check-configs), `legacy/main.py` (the original launcher, unchanged). What was
 checked about equivalence with the original runs:
 `results/r7_reproduce/equivalence.md`.
+
+## 8. Online-gradient margins and per-step cost on cleaned Jena (Dec 23)
+
+Online-gradient and static MLPs (`scripts/ogd.py`, his predictor_template width-matched to about 19.7k weights) on the
+cleaned Jena stream (`jenac`), against the 25-seed LT/DSSM checkpoints of section 7. Medians across seeds, upper 1% trim.
+Summaries: `results/r8_cost_ogd/ogd_variants.json` (from `scripts/ogd_variants.py`), per-run `ogd_jenac_summaries/`.
+
+| Model | Seeds | NLL trim | MSE trim | ms/step (1 thread) | kFLOP/step | Weights updated/step |
+|---|---|---|---|---|---|---|
+| LT-Structured (K=100; K=1) | 25 | 2.48 | 6.29 | 0.94; 0.37 | 1026; 40 | 0 (filter state) |
+| LT-Unstructured (K=100; K=1) | 25 | 2.58 | 6.22 | 0.48; 0.40 | 966; 41 | 0 |
+| DSSM (K=100; K=1) | 25 | 3.01 | 54.2 | 0.63; 0.17 | 385; 40 | 0 |
+| Static MLP | 5 | 1.48 | 0.96 | 0.04 | 39 | 0 |
+| Online SGD, all weights | 5 | 1.55 | 0.75 | 0.64 | 113 | 19,670 |
+| Online SGD, output layer | 3 | 1.53 | 0.75 | 0.62 | 39 | 266 |
+| Online Adam, all weights | 5 | 2.92 | 1.02 | 1.24 | 113 | 19,670 |
+| Online Adam, output layer | 3 | 3.58 | 0.80 | 0.61 | 39 | 266 |
+| Online SGD, 8 lags | 3 | 1.35 | 0.46 | 0.65 | 111 | 19,586 |
+| Online Adam, 8 lags | 3 | 2.81 | 0.56 | 1.14 | 111 | 19,586 |
+
+- Worst online-SGD / static seed beats the best of 25 LT-Structured seeds on trimmed NLL (1.57 vs 1.77) and trimmed MSE (0.99 vs 1.71).
+- Raw (unstandardised) target for the MLPs, 3 seeds: trimmed MSE 0.80 (SGD), 0.93 (Adam), 1.00 (static): target scaling is not the cause.
+- Cost: `scripts/bench_lean.py` (LT/DSSM: `predict(h, x, K)` + `update_state`, paper checkpoints seed 2300) and
+  `scripts/bench_step.py` (MLPs: predict + one gradient step), best of 5 passes over 2,000 steps; FLOPs from
+  `torch.utils.flop_counter`. Wall time at these sizes is mostly framework overhead. Online gradient is not cheaper than LT.
+- Multi-step forecast table rerun on cleaned inputs (`scripts/forecast_eval.py --clean`): `forecast_clean_jena.json`; trimmed NLL within 0.01 of the raw-input run.
