@@ -22,6 +22,7 @@ ap.add_argument("--H", type=int, default=24)
 ap.add_argument("--horizons", default="1,6,24")
 ap.add_argument("--stride", type=int, default=6)
 ap.add_argument("--K", type=int, default=100)
+ap.add_argument("--gated", action="store_true", help="checkpoint uses the gated residual transition (revision_2026_12/richer_transition)")
 ap.add_argument("--clean", action="store_true", help="Jena: set the -9999 wind error codes to 0 before standardisation (inference only)")
 ap.add_argument("--mode", default="latent", choices=["latent", "pseudo_obs"], help="latent: LT h-step predictive (transition iterated, no observations); pseudo_obs: old rollout feeding sampled y back")
 a = ap.parse_args()
@@ -29,6 +30,8 @@ hs = [int(v) for v in a.horizons.split(",")]
 if a.src == "jena":
     REPO = Path("/home/user/r3/lt_repo"); sys.path.insert(0, str(REPO)); import os; os.chdir(REPO)
     from training.trainer import Trainer as Tr
+    if a.gated:
+        sys.path.insert(0, "/home/claude/latenttrack/revision_2026_12/richer_transition"); import transition; transition.install()
     if a.clean:
         import data.jena_climate as _jc
         _oi = _jc.JenaClimate.__iter__

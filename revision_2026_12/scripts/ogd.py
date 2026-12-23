@@ -65,6 +65,10 @@ def lagged(y_std: np.ndarray, prev: np.ndarray) -> np.ndarray:
     return out
 
 
+INNER = 1  # gradient steps per revealed point (--inner)
+FAMS = {"sgd", "adam"}
+
+
 def run_online(model, opt, X, Y):
     """Predict-then-update over a stream. X:(T,Din) Y:(T,) standardised. Returns mu, lv arrays."""
     mus, lvs = np.empty(len(Y)), np.empty(len(Y))
@@ -74,11 +78,14 @@ def run_online(model, opt, X, Y):
         mu, lv = out[:, 0], out[:, 1].clamp(LV_MIN, LV_MAX)
         mus[t], lvs[t] = float(mu), float(lv)
         if opt is not None:
-            loss = nll(mu, lv, Y[t:t + 1]).mean()
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_([p for g in opt.param_groups for p in g["params"]], 1.0)
-            opt.step()
+            for i in range(INNER):
+                if i > 0:
+                    out = model(x); mu, lv = out[:, 0], out[:, 1].clamp(LV_MIN, LV_MAX)
+                loss = nll(mu, lv, Y[t:t + 1]).mean()
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_([p for g in opt.param_groups for p in g["params"]], 1.0)
+                opt.step()
     return mus, lvs
 
 
@@ -94,12 +101,16 @@ def main():
     ap.add_argument("--lags", type=int, default=8, help="0 = same inputs as LT/DSSM (x only)")
     ap.add_argument("--raw_y", action="store_true", help="do not standardise the target (as the paper's models)")
     ap.add_argument("--head", action="store_true", help="online steps update only the output layer")
+    ap.add_argument("--inner", type=int, default=1, help="gradient steps per revealed point")
+    ap.add_argument("--families", default="sgd,adam", help="online optimisers to select over")
     args = ap.parse_args()
     global LAGS
     LAGS = args.lags
+    global INNER, FAMS
+    INNER = args.inner; FAMS = set(args.families.split(","))
     torch.set_num_threads(1)
 
-    variant = f"L{args.lags}" + ("_head" if args.head else "") + ("_rawy" if args.raw_y else "")
+    variant = f"L{args.lags}" + ("_head" if args.head else "") + ("_rawy" if args.raw_y else "") + (f"_in{args.inner}" if args.inner > 1 else "")
     cfg_dir = write_configs(args.ds, args.seed, HERE / "configs" / args.ds / f"OGD_{variant}_s{args.seed}")  # one folder per variant: parallel runs must not share it
     tr = FaithfulTrainer(config_path=cfg_dir, model_list=["DSSM"], auto_gen=False, save_dir=None, data_set=args.ds)
     cfg = tr.run_cfgs["DSSM"]  # only used for the shared data/train/eval fields
@@ -163,13 +174,13 @@ def main():
 
     # ---------- 2) select online optimiser on validation ----------
     val = {}
-    for (o, lr) in [("static", 0.0)] + GRID:
+    for (o, lr) in [("static", 0.0)] + [g for g in GRID if g[0] in FAMS]:
         m, op = make(o, lr)
         mu, lv = run_online(m, op, tt(Xval), tt(Yval))
         nv = 0.5 * (LOG2PI + lv + (Yval - mu) ** 2 / np.exp(lv)) + math.log(ys)  # raw units
         val[f"{o}_{lr:g}"] = trimmed_mean(nv) if np.all(np.isfinite(nv)) else float("inf")
     best = {}
-    for fam in ("sgd", "adam"):
+    for fam in [f for f in ("sgd", "adam") if f in FAMS]:
         k = min((k for k in val if k.startswith(fam)), key=lambda k: val[k])
         best[fam] = (fam, float(k.split("_")[1]))
     best["static"] = ("static", 0.0)
@@ -196,6 +207,8 @@ def main():
         tag = {"static": "Static-MLP", "sgd": "OGD-SGD", "adam": "OGD-Adam"}[name] + ("-x" if LAGS == 0 else "")
         if args.head and name != "static": tag += "-head"
         if args.raw_y: tag += "-rawy"
+        if args.inner > 1: tag += f"-in{args.inner}"
+        if args.inner > 1 and name == "static": continue  # identical to the inner=1 static run
         if args.head and name == "static": continue  # identical to the full-model static run
         out_dir = res_root / f"{tag}_s{args.seed}"
         out_dir.mkdir(parents=True, exist_ok=True)
