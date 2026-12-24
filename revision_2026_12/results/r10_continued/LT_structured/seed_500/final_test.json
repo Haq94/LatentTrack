@@ -1,0 +1,20 @@
+{
+ "model": "LT_structured",
+ "seed": 500,
+ "best_extra_epochs": 20,
+ "epochs_run": 20,
+ "val_nll_mean_start": 3.1023371931100154,
+ "val_nll_mean_best": 1.5628763529606076,
+ "best": {
+  "test_nll_mean": 1.4364361763000488,
+  "test_nll_trim": 1.3658846616744995,
+  "test_nll_med": 1.2752718925476074,
+  "test_mse_mean": 1.0715724229812622,
+  "test_mse_trim": 0.8967856168746948,
+  "test_mse_med": 0.32239851355552673,
+  "nll_max": 42.145381927490234
+ },
+ "T_train": 49064,
+ "T_fit": 44158,
+ "wall_s": 6359.865646123886
+}

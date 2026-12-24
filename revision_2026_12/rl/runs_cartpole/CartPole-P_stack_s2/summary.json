@@ -1,0 +1,32 @@
+{
+ "task": "CartPole-P",
+ "mem": "stack",
+ "seed": 2,
+ "steps": 500000,
+ "params": 10115,
+ "aux_weight": 0.01,
+ "final_train_return_last20": 422.05,
+ "eval": {
+  "clean": {
+   "return": 478.8666666666667,
+   "pred_var": null
+  },
+  "noise0.5": {
+   "return": 183.23333333333332,
+   "pred_var": null
+  },
+  "noise1": {
+   "return": 56.833333333333336,
+   "pred_var": null
+  },
+  "drop0.2": {
+   "return": 206.66666666666666,
+   "pred_var": null
+  },
+  "drop0.5": {
+   "return": 36.6,
+   "pred_var": null
+  }
+ },
+ "wall_s": 877.4281663894653
+}
