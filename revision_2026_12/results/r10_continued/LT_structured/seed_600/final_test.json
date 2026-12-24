@@ -1,0 +1,29 @@
+{
+ "model": "LT_structured",
+ "seed": 600,
+ "best_extra_epochs": 20,
+ "epochs_run": 20,
+ "val_nll_mean_start": 1.9295283253709006,
+ "val_nll_mean_best": 1.585402003026621,
+ "best": {
+  "test_nll_mean": 1.4652199745178223,
+  "test_nll_trim": 1.356666088104248,
+  "test_nll_med": 1.1446964740753174,
+  "test_mse_mean": 1.306543231010437,
+  "test_mse_trim": 0.9625030159950256,
+  "test_mse_med": 0.31031107902526855,
+  "nll_max": 91.04710388183594
+ },
+ "T_train": 49064,
+ "T_fit": 44158,
+ "latest": {
+  "test_nll_mean": 1.4652199745178223,
+  "test_nll_trim": 1.356666088104248,
+  "test_nll_med": 1.1446964740753174,
+  "test_mse_mean": 1.306543231010437,
+  "test_mse_trim": 0.9625030159950256,
+  "test_mse_med": 0.31031107902526855,
+  "nll_max": 91.04710388183594
+ },
+ "wall_s": 12949.715827226639
+}

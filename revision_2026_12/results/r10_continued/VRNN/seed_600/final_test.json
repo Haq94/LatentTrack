@@ -1,0 +1,29 @@
+{
+ "model": "VRNN",
+ "seed": 600,
+ "best_extra_epochs": 20,
+ "epochs_run": 20,
+ "val_nll_mean_start": 3.7153004209119547,
+ "val_nll_mean_best": 1.9714288549232717,
+ "best": {
+  "test_nll_mean": 1.8416944742202759,
+  "test_nll_trim": 1.7733949422836304,
+  "test_nll_med": 1.4597501754760742,
+  "test_mse_mean": 4.533203125,
+  "test_mse_trim": 3.556751251220703,
+  "test_mse_med": 0.7169101238250732,
+  "nll_max": 22.43582534790039
+ },
+ "T_train": 49064,
+ "T_fit": 44158,
+ "latest": {
+  "test_nll_mean": 1.8416944742202759,
+  "test_nll_trim": 1.7733949422836304,
+  "test_nll_med": 1.4597501754760742,
+  "test_mse_mean": 4.533203125,
+  "test_mse_trim": 3.556751251220703,
+  "test_mse_med": 0.7169101238250732,
+  "nll_max": 22.43582534790039
+ },
+ "wall_s": 15957.187862873077
+}

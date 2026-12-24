@@ -7,7 +7,9 @@ Memories (all trained end to end by the PPO loss, same rollout and update settin
   lt        : LatentTrack-Structured from the paper's code (Enc + GRUSummarizer + posterior, transition and
               hypernetwork heads, unchanged). It filters the observation stream: x_t = (o_{t-1}, a_{t-1}),
               y_t = o_t, and is also trained with its own ELBO (next-observation NLL + KL to the transition).
-              Policy input = [h_t, mean and log-std of q(z_t | h_t)].
+              Policy input = h_t (LT's filter state; q(z_t | h_t) is a function of h_t). Feeding the mean and
+              log-std of q as extra inputs stopped PPO from learning, and a weight of 0.1 on the ELBO did too,
+              so the default joint weight is 0.01 (--aux) for lt and gru_pred.
   gru, lstm : recurrent cell on the same input (o_{t-1}, a_{t-1}, o_t); policy input = hidden state.
   gru_pred  : GRU plus a Gaussian next-observation head trained with the same NLL weight as LT's ELBO
               (control: does LT help only because of the extra prediction loss?).
@@ -28,15 +30,19 @@ sys.path.insert(0, str(LT_REPO))
 from models.latenttrack import LatentTrack, LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX  # noqa: E402
 from models.predictor_template import predictor_template  # noqa: E402
 
+DETACH = False  # --lt_detach: the policy does not backpropagate into LT, which learns only from its own ELBO
+FEAT = "hz"  # policy input from LT: "hz" = [h, mean and log-std of q(z|h)], "h" = h only (--lt_feat)
 TASKS = {"CartPole-P": ("CartPole-v1", [0, 2]), "Acrobot-P": ("Acrobot-v1", [0, 1, 2, 3])}
 
 
 class Hide(gym.ObservationWrapper):
     def __init__(self, env, keep):
         super().__init__(env); self.keep = keep
+        # fixed scaling so every observed dimension is O(1): CartPole position / 2.4, angle / 0.21; Acrobot cos/sin already O(1)
+        self.scale = np.array({(0, 2): [2.4, 0.21]}.get(tuple(keep), [1.0] * len(keep)), dtype=np.float32)
         lo, hi = env.observation_space.low[keep], env.observation_space.high[keep]
         self.observation_space = gym.spaces.Box(lo, hi, dtype=np.float32)
-    def observation(self, o): return o[self.keep].astype(np.float32)
+    def observation(self, o): return (o[self.keep] / self.scale).astype(np.float32)
 
 
 def make_env(task, seed, i):
@@ -72,7 +78,7 @@ class LTMem(nn.Module):
         super().__init__()
         self.lt = LatentTrack(h_dim=H, x_dim=x_dim, y_dim=y_dim, z_dim=z_dim, hyper_hidden_dim=32, enc_dim=enc_dim,
                               structured=True, predictor=predictor_template(x_dim, y_dim, pred_hidden))
-        self.H = H; self.z_dim = z_dim; self.K_unc = K_unc; self.out_dim = H + 2 * z_dim
+        self.H = H; self.z_dim = z_dim; self.K_unc = K_unc; self.feat = FEAT; self.out_dim = H if FEAT == "h" else H + 2 * z_dim
     def init(self, B): return torch.zeros(B, self.H)
     def _head(self, x, theta):
         mu, lv = self.lt._apply_lt_full(x, theta); return mu, lv.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)
@@ -91,7 +97,9 @@ class LTMem(nn.Module):
                 mt, lvt = lt.transition(hk, zp); zt = mt + torch.exp(0.5 * lvt.clamp(LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX)) * torch.randn_like(mt)
                 m_k, lv_k = self._head(x_t.repeat(K, 1), lt.hyper(zt)); m_k = m_k.view(K, B, -1); v_k = lv_k.exp().view(K, B, -1)
                 pv = (v_k.mean(0) + m_k.var(0, unbiased=False)).mean(-1)
-        feat = torch.cat([h.squeeze(0), q.loc, torch.log(q.scale)], -1)
+        if DETACH: h_pol = h.squeeze(0).detach()
+        else: h_pol = h.squeeze(0)
+        feat = h_pol if self.feat == "h" else torch.cat([h.squeeze(0), q.loc, torch.log(q.scale)], -1)
         return feat, h.squeeze(0), nll + kl, pv
 
 
@@ -113,6 +121,9 @@ class Agent(nn.Module):
         f = self.mem.out_dim
         self.pi = nn.Sequential(nn.Linear(f, 64), nn.Tanh(), nn.Linear(64, n_act))
         self.v = nn.Sequential(nn.Linear(f, 64), nn.Tanh(), nn.Linear(64, 1))
+        for head, g in ((self.pi, 0.01), (self.v, 1.0)):  # standard PPO initialisation of the heads
+            for i, l in enumerate([m for m in head if isinstance(m, nn.Linear)]):
+                nn.init.orthogonal_(l.weight, g if i == 1 else math.sqrt(2)); nn.init.zeros_(l.bias)
     def step(self, s, o_prev, a_prev, o_t, done_prev, want_unc=False):
         """done_prev: 1 where o_t is the first observation of a new episode (memory reset)."""
         m = (1 - done_prev).unsqueeze(-1)
@@ -126,7 +137,7 @@ class Agent(nn.Module):
 def evaluate(agent, task, seed, episodes=20, noise=0.0, drop=0.0):
     """Greedy-free (sampled) evaluation; noise: Gaussian std in units of each observed dim's spread; drop: prob. an observation is zeroed."""
     name, keep = TASKS[task]; env = Hide(gym.make(name), keep); rng = np.random.default_rng(seed + 77)
-    scale = np.array([1.0, 0.1] if task == "CartPole-P" else [0.5] * 4, dtype=np.float32)
+    scale = np.array([0.4, 0.5] if task == "CartPole-P" else [0.5] * 4, dtype=np.float32)  # noise std per observed dim, in scaled units
     rets, pvs, pv_clean_steps = [], [], []
     with torch.no_grad():
         for ep in range(episodes):
@@ -150,10 +161,13 @@ def main():
     ap.add_argument("--task", default="CartPole-P", choices=list(TASKS)); ap.add_argument("--mem", default="lt", choices=["lt", "gru", "lstm", "gru_pred", "stack"])
     ap.add_argument("--seed", type=int, default=0); ap.add_argument("--steps", type=int, default=300_000)
     ap.add_argument("--envs", type=int, default=8); ap.add_argument("--T", type=int, default=128)
-    ap.add_argument("--lr", type=float, default=2.5e-4); ap.add_argument("--aux", type=float, default=0.1, help="weight of the prediction loss (lt, gru_pred)")
-    ap.add_argument("--epochs", type=int, default=4); ap.add_argument("--mb_envs", type=int, default=4)
+    ap.add_argument("--lr", type=float, default=1e-3); ap.add_argument("--aux", type=float, default=0.01, help="weight of the prediction loss (lt, gru_pred)")
+    ap.add_argument("--epochs", type=int, default=4); ap.add_argument("--mb_envs", type=int, default=2)
     ap.add_argument("--out", default="/home/user/r3/lt/rl/runs"); ap.add_argument("--eval_every", type=int, default=25)
+    ap.add_argument("--lt_feat", default="h", choices=["hz", "h"])
+    ap.add_argument("--lt_detach", action="store_true")
     a = ap.parse_args()
+    global FEAT, DETACH; FEAT = a.lt_feat; DETACH = a.lt_detach
     torch.set_num_threads(1); torch.manual_seed(a.seed); np.random.seed(a.seed)
     out = Path(a.out) / f"{a.task}_{a.mem}_s{a.seed}"; out.mkdir(parents=True, exist_ok=True)
     envs = gym.vector.SyncVectorEnv([make_env(a.task, a.seed, i) for i in range(a.envs)], autoreset_mode=gym.vector.AutoresetMode.SAME_STEP)

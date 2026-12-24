@@ -1,0 +1,29 @@
+{
+ "model": "DSSM",
+ "seed": 600,
+ "best_extra_epochs": 8,
+ "epochs_run": 11,
+ "val_nll_mean_start": 3.358571981683926,
+ "val_nll_mean_best": 2.437613319291225,
+ "best": {
+  "test_nll_mean": 2.235177755355835,
+  "test_nll_trim": 2.086793899536133,
+  "test_nll_med": 1.8212742805480957,
+  "test_mse_mean": 11.524455070495605,
+  "test_mse_trim": 9.447290420532227,
+  "test_mse_med": 0.9926207661628723,
+  "nll_max": 74.95037078857422
+ },
+ "T_train": 49064,
+ "T_fit": 44158,
+ "latest": {
+  "test_nll_mean": 3.2760796546936035,
+  "test_nll_trim": 2.6904726028442383,
+  "test_nll_med": 1.571164608001709,
+  "test_mse_mean": 5.597316741943359,
+  "test_mse_trim": 4.308712005615234,
+  "test_mse_med": 0.4378383755683899,
+  "nll_max": 221.52357482910156
+ },
+ "wall_s": 2155.0326108932495
+}
