@@ -1,0 +1,15 @@
+lt 0
+gru 0
+lstm 0
+gru_pred 0
+stack 0
+lt 1
+gru 1
+lstm 1
+gru_pred 1
+stack 1
+lt 2
+gru 2
+lstm 2
+gru_pred 2
+stack 2

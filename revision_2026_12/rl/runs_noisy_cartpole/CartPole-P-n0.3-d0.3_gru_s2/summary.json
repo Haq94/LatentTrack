@@ -1,0 +1,44 @@
+{
+ "task": "CartPole-P",
+ "mem": "gru",
+ "seed": 2,
+ "steps": 500000,
+ "params": 22339,
+ "aux_weight": 0.01,
+ "final_train_return_last20": 134.65,
+ "eval": {
+  "train_conditions": {
+   "return": 109.9,
+   "pred_var": null
+  },
+  "train_noise_x2": {
+   "return": 55.56666666666667,
+   "pred_var": null
+  },
+  "train_drop_0.5": {
+   "return": 84.36666666666666,
+   "pred_var": null
+  },
+  "clean": {
+   "return": 266.6333333333333,
+   "pred_var": null
+  },
+  "noise0.5": {
+   "return": 172.66666666666666,
+   "pred_var": null
+  },
+  "noise1": {
+   "return": 84.33333333333333,
+   "pred_var": null
+  },
+  "drop0.2": {
+   "return": 305.46666666666664,
+   "pred_var": null
+  },
+  "drop0.5": {
+   "return": 105.3,
+   "pred_var": null
+  }
+ },
+ "wall_s": 874.6870801448822
+}

@@ -1,0 +1,7 @@
+Noisy CartPole (velocities hidden, obs noise sd 0.3, 30% dropped frames), 500k steps, 3 seeds. Mean return over 30 eval episodes (max 500).
+memory | train conditions (per seed) | noise x2 | drop 0.5 | clean
+stack | 200 [160, 206, 232] | 82 | 120 | 486
+lstm | 173 [49, 222, 249] | 83 | 101 | 229
+gru | 109 [93, 123, 110] | 56 | 82 | 175
+gru_pred | 204 [93, 266, 252] | 82 | 111 | 252
+lt | 78 [61, 94, 78] | 57 | 64 | 120
