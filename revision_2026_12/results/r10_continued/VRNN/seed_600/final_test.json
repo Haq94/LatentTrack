@@ -1,29 +1,31 @@
 {
  "model": "VRNN",
  "seed": 600,
- "best_extra_epochs": 20,
- "epochs_run": 20,
+ "best_extra_epochs": 100,
+ "epochs_run": 100,
+ "early_stopped": false,
+ "max_extra_epochs": 100,
  "val_nll_mean_start": 3.7153004209119547,
- "val_nll_mean_best": 1.9714288549232717,
+ "val_nll_mean_best": 1.2392485139324283,
  "best": {
-  "test_nll_mean": 1.8416944742202759,
-  "test_nll_trim": 1.7733949422836304,
-  "test_nll_med": 1.4597501754760742,
-  "test_mse_mean": 4.533203125,
-  "test_mse_trim": 3.556751251220703,
-  "test_mse_med": 0.7169101238250732,
-  "nll_max": 22.43582534790039
+  "test_nll_mean": 1.1385672092437744,
+  "test_nll_trim": 1.0147747993469238,
+  "test_nll_med": 0.7650184631347656,
+  "test_mse_mean": 0.6191918253898621,
+  "test_mse_trim": 0.48568233847618103,
+  "test_mse_med": 0.15945999324321747,
+  "nll_max": 53.84735107421875
  },
  "T_train": 49064,
  "T_fit": 44158,
  "latest": {
-  "test_nll_mean": 1.8416944742202759,
-  "test_nll_trim": 1.7733949422836304,
-  "test_nll_med": 1.4597501754760742,
-  "test_mse_mean": 4.533203125,
-  "test_mse_trim": 3.556751251220703,
-  "test_mse_med": 0.7169101238250732,
-  "nll_max": 22.43582534790039
+  "test_nll_mean": 1.1385672092437744,
+  "test_nll_trim": 1.0147747993469238,
+  "test_nll_med": 0.7650184631347656,
+  "test_mse_mean": 0.6191918253898621,
+  "test_mse_trim": 0.48568233847618103,
+  "test_mse_med": 0.15945999324321747,
+  "nll_max": 53.84735107421875
  },
- "wall_s": 15957.187862873077
+ "wall_s": 20396.44914340973
 }

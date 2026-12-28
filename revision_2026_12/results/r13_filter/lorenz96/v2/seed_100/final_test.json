@@ -1,0 +1,40 @@
+{
+ "model": "v2",
+ "overrides": {
+  "state_dim": 48,
+  "pred_hidden": 20,
+  "hyper_hidden_dim": 12
+ },
+ "ystd": false,
+ "y_stats": null,
+ "n_params": 22210,
+ "seed": 100,
+ "ds": "lorenz96",
+ "warm_epochs": 6,
+ "best_extra_epochs": 56,
+ "epochs_run": 59,
+ "early_stopped": true,
+ "cap": 100,
+ "val_nll_mean_best": 1.8763279603776477,
+ "T_train": 20999,
+ "T_fit": 18899,
+ "wall_s": 3288.521184206009,
+ "test": {
+  "nll_mean": 2.1003878116607666,
+  "nll_trim": 2.0327627658843994,
+  "nll_med": 1.745316505432129,
+  "nll_max": 14.17723560333252,
+  "mse_mean": 3.5927295684814453,
+  "mse_trim": 3.2271437644958496,
+  "mse_med": 1.4448788166046143,
+  "cov50": 0.4599399933325925,
+  "cov80": 0.7483053672630292,
+  "cov90": 0.8487609734414935,
+  "cov95": 0.907434159351039,
+  "calib_err": 0.01658078967838532,
+  "crps_mean": 1.0618436594550067,
+  "crps_trim": 1.0194052201004014,
+  "crps_med": 0.7425911148377654,
+  "width90_mean": 5.496240736000015
+ }
+}

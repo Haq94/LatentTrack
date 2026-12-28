@@ -8,7 +8,8 @@ Protocol (after the original 6 epochs):
     KL weight held at its final value (the warm-up already ran);
   * after each epoch the model filters the whole training stream (no gradient) and is scored on the validation slice
     by mean NLL of its one-step predictive with K_eval samples, as in the paper's evaluation;
-  * patience 3 epochs (epochs without improvement), at most 20 extra epochs; the original 6 epochs act as warm-up;
+  * patience 3 epochs (epochs without improvement), at most 50 extra epochs (first sweep used 20; runs that reached
+    20 without stopping were resumed from their latest checkpoint with --resume); the original 6 epochs act as warm-up;
   * both the best-validation and the latest checkpoint are saved. The best one is scored once on the cleaned test
     stream; for the fixed seeds in --latest_seeds the latest one is scored too. The test stream is not looked at
     before training ends.
@@ -39,7 +40,8 @@ from utils.gen_config_jena_climate import create_jena_climate_config_json  # noq
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--seed", type=int, default=600); ap.add_argument("--model", default="LT_structured")
-ap.add_argument("--epochs", type=int, default=20); ap.add_argument("--patience", type=int, default=3)
+ap.add_argument("--epochs", type=int, default=50); ap.add_argument("--patience", type=int, default=3)
+ap.add_argument("--resume", action="store_true", help="continue a finished or interrupted run in --out from its latest checkpoint")
 ap.add_argument("--val_frac", type=float, default=0.1)
 ap.add_argument("--latest_seeds", default="0,600,1200,1800,2400")
 ap.add_argument("--out", default="revision_2026_12/results/r10_continued")
@@ -100,9 +102,24 @@ def val_score(sd_model):
             h = m.update_state(h_prev=h, x_t=x.squeeze(0) if x.shape[1] == 1 else x, y_t=y.squeeze(0) if y.shape[1] == 1 else y, K=K, double=bool(cfg.double))
     nll = np.asarray(nll); return trim(nll), float(nll.mean())
 
-v0 = val_score(STATE["model"]); print("VAL", 0, v0, flush=True)
-hist = [dict(epoch_extra=0, val_nll_trim=v0[0], val_nll_mean=v0[1])]; best = (v0[1], 0, {k: v.clone() for k, v in STATE["model"].items()}); bad = 0; t_start = time.time()
-for ep in range(1, a.epochs + 1):
+ck_latest = out / "model_latest.pt"; fin_path = out / "final_test.json"
+if a.resume and fin_path.exists():
+    f0 = json.loads(fin_path.read_text())
+    if f0.get("early_stopped", f0["epochs_run"] < 20) or f0["epochs_run"] >= a.epochs:
+        print("already finished:", f0["epochs_run"], "extra epochs"); sys.exit(0)
+if a.resume and ck_latest.exists() and (out / "history.json").exists():
+    L0 = torch.load(ck_latest, map_location="cpu", weights_only=False); B0 = torch.load(out / "model_best.pt", map_location="cpu", weights_only=False)
+    STATE["model"] = L0["model_state"]; STATE["opt"] = L0["optimizer_state"]
+    hist = json.loads((out / "history.json").read_text()); v0 = (hist[0]["val_nll_trim"], hist[0]["val_nll_mean"])
+    vals = [h["val_nll_mean"] for h in hist]; b_ep = int(B0["extra_epochs"])
+    best = (vals[b_ep], b_ep, B0["model_state"]); bad = len(hist) - 1 - b_ep
+    print("RESUME from extra epoch", len(hist) - 1, "best", b_ep, "bad", bad, flush=True)
+else:
+    v0 = val_score(STATE["model"]); print("VAL", 0, v0, flush=True)
+    hist = [dict(epoch_extra=0, val_nll_trim=v0[0], val_nll_mean=v0[1])]; best = (v0[1], 0, {k: v.clone() for k, v in STATE["model"].items()}); bad = 0
+t_start = time.time(); early = bad >= a.patience  # a resumed run that had already met the stopping rule stops here
+for ep in range(len(hist), a.epochs + 1):
+    if early: break
     t0 = time.time()
     r = tr.train_stateful(a.model).runs[a.seed]
     STATE["model"] = {k.replace("_orig_mod.", ""): v.detach().clone() for k, v in r.model.state_dict().items()}
@@ -113,7 +130,11 @@ for ep in range(1, a.epochs + 1):
     if v[1] < best[0]: best = (v[1], ep, {k: t.clone() for k, t in STATE["model"].items()}); bad = 0
     else:
         bad += 1
-        if bad >= a.patience: print("early stop at extra epoch", ep, "best", best[1], flush=True); break
+        if bad >= a.patience: print("early stop at extra epoch", ep, "best", best[1], flush=True); early = True
+    # keep a resumable checkpoint every epoch
+    torch.save({"model_state": STATE["model"], "optimizer_state": STATE["opt"], "extra_epochs": ep, "base_checkpoint": str(ck.relative_to(REPO))}, ck_latest)
+    torch.save({"model_state": best[2], "extra_epochs": best[1], "base_checkpoint": str(ck.relative_to(REPO))}, out / "model_best.pt")
+    if early: break
 torch.save({"model_state": best[2], "extra_epochs": best[1], "base_checkpoint": str(ck.relative_to(REPO)),
             "protocol": dict(val_frac=a.val_frac, patience=a.patience, max_extra_epochs=a.epochs, T_train=T_all, T_fit=T_fit, metric="val mean NLL")}, out / "model_best.pt")
 torch.save({"model_state": STATE["model"], "optimizer_state": STATE["opt"], "extra_epochs": len(hist) - 1, "base_checkpoint": str(ck.relative_to(REPO))}, out / "model_latest.pt")
@@ -126,7 +147,7 @@ def test_score(state):
     mse = np.asarray(res["series__mse_pt"]).reshape(len(res["series__mse_pt"]), -1).mean(1)
     return dict(test_nll_mean=float(nll.mean()), test_nll_trim=trim(nll), test_nll_med=float(np.median(nll)), test_mse_mean=float(mse.mean()),
                 test_mse_trim=trim(mse), test_mse_med=float(np.median(mse)), nll_max=float(nll.max()))
-fin = dict(model=a.model, seed=a.seed, best_extra_epochs=best[1], epochs_run=len(hist) - 1, val_nll_mean_start=v0[1], val_nll_mean_best=best[0],
+fin = dict(model=a.model, seed=a.seed, best_extra_epochs=best[1], epochs_run=len(hist) - 1, early_stopped=early, max_extra_epochs=a.epochs, val_nll_mean_start=v0[1], val_nll_mean_best=best[0],
            best=test_score(best[2]), T_train=T_all, T_fit=T_fit)
 if str(a.seed) in a.latest_seeds.split(","): fin["latest"] = test_score(STATE["model"])
 fin["wall_s"] = time.time() - t_start
