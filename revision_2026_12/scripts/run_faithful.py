@@ -24,14 +24,15 @@ import sys
 import time
 from pathlib import Path
 
-SRC = Path("/home/user/campaign/orig/lt_full")
+import os as _os_rf
+SRC = Path(_os_rf.environ.get("LT_ORIG", "/home/user/campaign/orig/lt_full"))  # his original code; LT_ORIG points elsewhere on another machine
 sys.path.insert(0, str(SRC))
 
 import data.jena_climate as jc  # noqa: E402  (his module)
 from training.trainer import Trainer  # noqa: E402  (his trainer, unchanged)
 
 HERE = Path(__file__).resolve().parent
-DATA = Path("/home/user/campaign/data")
+DATA = Path(_os_rf.environ.get("LT_DATA", "/home/user/campaign/data"))
 
 # Dataset-specific fields. Everything else is copied from his Jena common.json.
 # Jena: 10-min rows, downsample 6 -> hourly sets, horizon 6 raw rows -> 1 hour ahead.

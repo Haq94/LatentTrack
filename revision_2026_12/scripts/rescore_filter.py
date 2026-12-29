@@ -42,6 +42,10 @@ RF.DATASETS["airqd"] = dict(csv=Path("/home/user/campaign/data/filter/airq_aoti_
 RF.DATASETS["windd"] = dict(csv=Path("/home/user/campaign/data/filter/wind_hourly_change.csv"), target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=14, horizon=1, downsample=1)  # wind farm T290 + 6 neighbours, hourly, change target (Dec 28)
 RF.DATASETS["trafficd"] = dict(csv=Path("/home/user/campaign/data/filter/traffic_hourly_change.csv"), target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=14, horizon=1, downsample=1)  # road sensor T572 + 6 neighbours, hourly, change target
 RF.DATASETS["londond"] = dict(csv=Path("/home/user/campaign/data/filter/london_change.csv"), target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=6, horizon=1, downsample=1)  # London GR9 PM2.5/PM10/NO2, hourly, change target
+# Electricity day-ahead prices (Dec 29, Haq: dataset with extreme drift): target market + 6 neighbouring markets, hourly 2019-2022, change target
+_ED = Path(os.environ.get("LT_ELEC_DATA", "/mnt/project-files/lt-electricity/data"))
+RF.DATASETS["elecde"] = dict(csv=_ED / "elec_de_change.csv", target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=14, horizon=1, downsample=1)  # Germany-Luxembourg
+RF.DATASETS["elecno2"] = dict(csv=_ED / "elec_no2_change.csv", target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=14, horizon=1, downsample=1)  # southern Norway
 # LT variants (revision Dec 27), all near VRNN's 20,758 parameters on Jena; v3 is LTCarry (lt_carry.py)
 VARIANTS = {"LT_structured": ("LT_structured", {}), "v1": ("LT_structured", dict(state_dim=56, pred_hidden=16, hyper_hidden_dim=12)),
             "v2": ("LT_structured", dict(state_dim=48, pred_hidden=20, hyper_hidden_dim=12)), "v3": ("LT_structured", {}),
@@ -49,7 +53,7 @@ VARIANTS = {"LT_structured": ("LT_structured", {}), "v1": ("LT_structured", dict
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True, choices=list(VARIANTS))
-ap.add_argument("--seed", type=int, required=True); ap.add_argument("--ds", required=True, choices=["lorenz96", "airq", "lorenz96d", "airqd", "windd", "trafficd", "londond"])
+ap.add_argument("--seed", type=int, required=True); ap.add_argument("--ds", required=True, choices=["lorenz96", "airq", "lorenz96d", "airqd", "windd", "trafficd", "londond", "elecde", "elecno2"])
 ap.add_argument("--warm_epochs", type=int, default=6); ap.add_argument("--cap", type=int, default=100)
 ap.add_argument("--patience", type=int, default=3); ap.add_argument("--val_frac", type=float, default=0.1)
 ap.add_argument("--ystd", action="store_true", help="standardise the target with training-split mean and SD"); ap.add_argument("--K_eval", type=int, default=100); ap.add_argument("--resume", action="store_true")
