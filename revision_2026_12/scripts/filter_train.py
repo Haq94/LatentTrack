@@ -55,7 +55,7 @@ VARIANTS = {"LT_structured": ("LT_structured", {}), "v1": ("LT_structured", dict
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True, choices=list(VARIANTS))
-ap.add_argument("--seed", type=int, required=True); ap.add_argument("--ds", required=True, choices=["lorenz96", "airq", "lorenz96d", "airqd", "windd", "trafficd", "londond", "elecde", "elecno2"])
+ap.add_argument("--seed", type=int, required=True); ap.add_argument("--ds", required=True, choices=["lorenz96", "airq", "lorenz96d", "airqd", "windd", "trafficd", "londond", "elecde", "elecno2", "jenac"])
 ap.add_argument("--warm_epochs", type=int, default=6); ap.add_argument("--cap", type=int, default=100)
 ap.add_argument("--patience", type=int, default=3); ap.add_argument("--val_frac", type=float, default=0.1)
 ap.add_argument("--ystd", action="store_true", help="standardise the target with training-split mean and SD"); ap.add_argument("--K_eval", type=int, default=100); ap.add_argument("--resume", action="store_true")
