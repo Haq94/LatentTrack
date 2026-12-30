@@ -205,7 +205,7 @@ yv = np.asarray(res["series__y"]).reshape(len(nll), -1).mean(1)
 np.savez_compressed(out / "test_series.npz", nll=nll, mse=mse, y=yv, mean=np.asarray(res["series__mean"]).reshape(len(nll), -1).mean(1),
                     var_tot=np.asarray(res["series__var_tot"]).reshape(len(nll), -1).mean(1))
 fin = dict(model=a.model, overrides=OVR, ystd=bool(a.ystd), y_stats=(RF.target_stats(a.ds) if a.ystd else None), n_params=int(sum(p.numel() for p in m.parameters())), seed=a.seed, ds=a.ds, warm_epochs=a.warm_epochs, best_extra_epochs=best[1], epochs_run=len(hist) - 1,
-           early_stopped=early, cap=a.cap, val_nll_mean_best=best[0], T_train=T_all, T_fit=T_fit, wall_s=time.time() - t_start,
+           early_stopped=early, cap=a.cap, patience=a.patience, val_nll_mean_best=best[0], T_train=T_all, T_fit=T_fit, wall_s=time.time() - t_start,
            test=dict(nll_mean=float(nll.mean()), nll_trim=trim(nll), nll_med=float(np.median(nll)), nll_max=float(nll.max()),
                      mse_mean=float(mse.mean()), mse_trim=trim(mse), mse_med=float(np.median(mse)), **calib_metrics(res)))
 fin_path.write_text(json.dumps(fin, indent=1)); print("FINAL", json.dumps(fin), flush=True)
