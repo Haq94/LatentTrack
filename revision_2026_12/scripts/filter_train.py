@@ -36,14 +36,15 @@ import run_faithful as RF  # noqa: E402  (puts his repo copy on sys.path)
 import training.trainer as T  # noqa: E402  (his trainer, same module object run_faithful imported)
 from calib import calib_metrics  # noqa: E402
 
-RF.DATASETS["lorenz96"] = dict(csv=Path("/home/user/campaign/data/filter/lorenz96.csv"), target_col="y", drop_cols=["date"], x_dim=20, horizon=1, downsample=1)
-RF.DATASETS["airq"] = dict(csv=Path("/home/user/campaign/data/filter/airq_aoti.csv"), target_col="y", drop_cols=["date", "y_observed"], x_dim=12, horizon=1, downsample=1)
+_FD = Path(os.environ.get("LT_FILTER_DATA", "/home/user/campaign/data/filter"))  # override for other machines (Dec 30)
+RF.DATASETS["lorenz96"] = dict(csv=(_FD / "lorenz96.csv"), target_col="y", drop_cols=["date"], x_dim=20, horizon=1, downsample=1)
+RF.DATASETS["airq"] = dict(csv=(_FD / "airq_aoti.csv"), target_col="y", drop_cols=["date", "y_observed"], x_dim=12, horizon=1, downsample=1)
 # Change-target versions (Haq approved Dec 28): target = next reading minus the current one; air quality divided by the PM2.5 level's training SD
-RF.DATASETS["lorenz96d"] = dict(csv=Path("/home/user/campaign/data/filter/lorenz96_change.csv"), target_col="dy", drop_cols=["date", "y"], x_dim=20, horizon=1, downsample=1)
-RF.DATASETS["airqd"] = dict(csv=Path("/home/user/campaign/data/filter/airq_aoti_change.csv"), target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=12, horizon=1, downsample=1)
-RF.DATASETS["windd"] = dict(csv=Path("/home/user/campaign/data/filter/wind_hourly_change.csv"), target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=14, horizon=1, downsample=1)  # wind farm T290 + 6 neighbours, hourly, change target (Dec 28)
-RF.DATASETS["trafficd"] = dict(csv=Path("/home/user/campaign/data/filter/traffic_hourly_change.csv"), target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=14, horizon=1, downsample=1)  # road sensor T572 + 6 neighbours, hourly, change target
-RF.DATASETS["londond"] = dict(csv=Path("/home/user/campaign/data/filter/london_change.csv"), target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=6, horizon=1, downsample=1)  # London GR9 PM2.5/PM10/NO2, hourly, change target
+RF.DATASETS["lorenz96d"] = dict(csv=(_FD / "lorenz96_change.csv"), target_col="dy", drop_cols=["date", "y"], x_dim=20, horizon=1, downsample=1)
+RF.DATASETS["airqd"] = dict(csv=(_FD / "airq_aoti_change.csv"), target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=12, horizon=1, downsample=1)
+RF.DATASETS["windd"] = dict(csv=(_FD / "wind_hourly_change.csv"), target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=14, horizon=1, downsample=1)  # wind farm T290 + 6 neighbours, hourly, change target (Dec 28)
+RF.DATASETS["trafficd"] = dict(csv=(_FD / "traffic_hourly_change.csv"), target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=14, horizon=1, downsample=1)  # road sensor T572 + 6 neighbours, hourly, change target
+RF.DATASETS["londond"] = dict(csv=(_FD / "london_change.csv"), target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=6, horizon=1, downsample=1)  # London GR9 PM2.5/PM10/NO2, hourly, change target
 # Electricity day-ahead prices (Dec 29, Haq: dataset with extreme drift): target market + 6 neighbouring markets, hourly 2019-2022, change target
 _ED = Path(os.environ.get("LT_ELEC_DATA", "/mnt/project-files/lt-electricity/data"))
 RF.DATASETS["elecde"] = dict(csv=_ED / "elec_de_change.csv", target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=14, horizon=1, downsample=1)  # Germany-Luxembourg
@@ -54,7 +55,9 @@ VARIANTS = {"LT_structured": ("LT_structured", {}), "v1": ("LT_structured", dict
             "LT_unstructured": ("LT_unstructured", {}), "VRNN": ("VRNN", {}), "DSSM": ("DSSM", {}), "GRU": ("DSSM", {}),
             "LT_structured_ig": ("LT_structured", {}), "LT_unstructured_ig": ("LT_unstructured", {}),
             "LT_structured_hpred": ("LT_structured", {}),
-            "LT_structured_film": ("LT_structured", {})}  # _film = LT as an adapter on a shared predictor (lt_adapter.py, Dec 30)  # _hpred = diagnostic ablation, predictor also sees P h_{t-1} (lt_hpred.py)  # _ig = innovation-gated LT (lt_innov.py, Dec 30)
+            "LT_structured_film": ("LT_structured", {}),
+            "LT_structured_films": ("LT_structured", {}),
+            **{f"LT_structured_ad_{k}": ("LT_structured", {}) for k in ["film", "film_shared", "shift", "scale", "lora1", "lora2", "last", "subspace"]}}  # adapter taxonomy (lt_adapter_kinds.py)  # _films = adapter with a small shared predictor (lt_adapter.SMALL)  # _film = LT as an adapter on a shared predictor (lt_adapter.py, Dec 30)  # _hpred = diagnostic ablation, predictor also sees P h_{t-1} (lt_hpred.py)  # _ig = innovation-gated LT (lt_innov.py, Dec 30)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True, choices=list(VARIANTS))
@@ -91,10 +94,14 @@ def _build_v(cfg):
         from utils.model_builders import _get_x_dim, _get_y_dim
         from gru_baseline import GRUGauss
         return GRUGauss(x_dim=_get_x_dim(cfg), y_dim=_get_y_dim(cfg))
-    if a.model.endswith("_film"):
+    if "_ad_" in a.model:
         from utils.model_builders import _get_x_dim, _get_y_dim
-        from lt_adapter import make_adapter
-        return make_adapter(_build, cfg, _get_x_dim(cfg), _get_y_dim(cfg))
+        from lt_adapter_kinds import make_kind
+        return make_kind(_build, cfg, _get_x_dim(cfg), _get_y_dim(cfg), a.model.split("_ad_")[1])
+    if a.model.endswith("_film") or a.model.endswith("_films"):
+        from utils.model_builders import _get_x_dim, _get_y_dim
+        from lt_adapter import make_adapter, SMALL
+        return make_adapter(_build, cfg, _get_x_dim(cfg), _get_y_dim(cfg), **(SMALL if a.model.endswith("_films") else {}))
     if a.model.endswith("_hpred"):
         from utils.model_builders import _get_x_dim, _get_y_dim
         from lt_hpred import make_hpred

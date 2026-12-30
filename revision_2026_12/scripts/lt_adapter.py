@@ -11,7 +11,11 @@ from models.latenttrack import LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX
 
 H, HH, ENC_DIM = 32, 6, 15
 
-def make_adapter(build, cfg, x_dim, y_dim):
+# Small version (_films, Haq Dec 30: keep the shared predictor small, put the freed parameters into the parts matched to VRNN):
+# H = 9 (his original predictor size), HH = 16, enc_dim 20 (GRU 16,512 vs VRNN 17,280).
+SMALL = dict(H=9, HH=16, ENC_DIM=20)
+
+def make_adapter(build, cfg, x_dim, y_dim, H=H, HH=HH, ENC_DIM=ENC_DIM):
     c = dict(cfg); c["enc_dim"] = ENC_DIM
     model = build(c)
     base = model.__class__
