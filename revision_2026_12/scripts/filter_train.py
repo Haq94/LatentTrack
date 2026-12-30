@@ -52,7 +52,9 @@ RF.DATASETS["elecno2"] = dict(csv=_ED / "elec_no2_change.csv", target_col="dy_sc
 VARIANTS = {"LT_structured": ("LT_structured", {}), "v1": ("LT_structured", dict(state_dim=56, pred_hidden=16, hyper_hidden_dim=12)),
             "v2": ("LT_structured", dict(state_dim=48, pred_hidden=20, hyper_hidden_dim=12)), "v3": ("LT_structured", {}),
             "LT_unstructured": ("LT_unstructured", {}), "VRNN": ("VRNN", {}), "DSSM": ("DSSM", {}), "GRU": ("DSSM", {}),
-            "LT_structured_ig": ("LT_structured", {}), "LT_unstructured_ig": ("LT_unstructured", {})}  # _ig = innovation-gated LT (lt_innov.py, Dec 30)
+            "LT_structured_ig": ("LT_structured", {}), "LT_unstructured_ig": ("LT_unstructured", {}),
+            "LT_structured_hpred": ("LT_structured", {}),
+            "LT_structured_film": ("LT_structured", {})}  # _film = LT as an adapter on a shared predictor (lt_adapter.py, Dec 30)  # _hpred = diagnostic ablation, predictor also sees P h_{t-1} (lt_hpred.py)  # _ig = innovation-gated LT (lt_innov.py, Dec 30)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True, choices=list(VARIANTS))
@@ -89,6 +91,14 @@ def _build_v(cfg):
         from utils.model_builders import _get_x_dim, _get_y_dim
         from gru_baseline import GRUGauss
         return GRUGauss(x_dim=_get_x_dim(cfg), y_dim=_get_y_dim(cfg))
+    if a.model.endswith("_film"):
+        from utils.model_builders import _get_x_dim, _get_y_dim
+        from lt_adapter import make_adapter
+        return make_adapter(_build, cfg, _get_x_dim(cfg), _get_y_dim(cfg))
+    if a.model.endswith("_hpred"):
+        from utils.model_builders import _get_x_dim, _get_y_dim
+        from lt_hpred import make_hpred
+        return make_hpred(_build, cfg, _get_x_dim(cfg), _get_y_dim(cfg))
     if a.model.endswith("_ig"):
         from lt_innov import make_gated
         return make_gated(_build(cfg))
