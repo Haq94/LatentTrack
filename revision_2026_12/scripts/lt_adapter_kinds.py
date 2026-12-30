@@ -23,9 +23,10 @@ KINDS = {"film": (16, 20), "film_shared": (21, 20), "shift": (21, 20), "scale": 
          "lora1w": (6, 14, 32), "lora2w": (4, 13, 32), "lorab4": (24, 19)}   # kind: (hh, enc_dim[, H])
 R_SUB = 8
 
-def make_kind(build, cfg, x_dim, y_dim, kind):
-    hh, enc = KINDS[kind][:2]; H = KINDS[kind][2] if len(KINDS[kind]) > 2 else H0
+def make_kind(build, cfg, x_dim, y_dim, kind, hh=None, enc=None, H=None, z=None, trans_hidden=None):
+    hh = hh or KINDS[kind][0]; enc = enc or KINDS[kind][1]; H = H or (KINDS[kind][2] if len(KINDS[kind]) > 2 else H0)
     c = dict(cfg); c["enc_dim"] = enc
+    if z: c["z_dim"] = int(z)
     model = build(c); base = model.__class__
     shapes = [(x_dim, H), (H, H), (H, 2 * y_dim)]                     # (in, out)
     n_full = sum(i * o + o for i, o in shapes)
@@ -90,5 +91,27 @@ def make_kind(build, cfg, x_dim, y_dim, kind):
     model.hyper = HyperNet(model.z_dim, P, hidden_dim=hh)
     with torch.no_grad():
         last = model.hyper.net[-1]; last.weight.mul_(0.1); last.bias.zero_()   # start close to the shared predictor
+    if trans_hidden and hasattr(model, "transition"):
+        zd = model.z_dim
+        model.transition.net = nn.Sequential(nn.Linear(model.h_dim + zd, trans_hidden), nn.ReLU(), nn.Linear(trans_hidden, 2 * zd))
     model.out_params = P; model.layer_shapes = None; model.adapter_kind = kind
     return model
+
+# Ablations of the small FiLM adapter (Dec 30): one change at a time; the GRU input size (enc_dim) is then re-chosen so the
+# total stays as close as possible to VRNN's total for the same inputs (VRNN unchanged).
+ABL = {"hh8": dict(hh=8), "hh32": dict(hh=32), "z4": dict(z=4), "z16": dict(z=16), "H5": dict(H=5), "H16": dict(H=16),
+       "trmlp": dict(trans_hidden=32)}
+
+def make_ablation(build, cfg, x_dim, y_dim, key, vrnn_cfg=None):
+    import json as _j
+    from pathlib import Path as _P
+    import run_faithful as _RF
+    if vrnn_cfg is None:
+        vc = dict(cfg); vc.update(_j.loads((_RF.SRC / "configs" / "VRNN.json").read_text())); vc["x_dim"] = x_dim; vc["y_dim"] = y_dim
+    else: vc = vrnn_cfg
+    target = sum(p.numel() for p in build(vc).parameters())
+    best = None
+    for e in range(4, 41):
+        m = make_kind(build, cfg, x_dim, y_dim, "film", enc=e, **ABL[key]); n = sum(p.numel() for p in m.parameters())
+        if best is None or abs(n - target) < abs(best[1] - target): best = (e, n)
+    return make_kind(build, cfg, x_dim, y_dim, "film", enc=best[0], **ABL[key])
