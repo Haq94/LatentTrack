@@ -51,7 +51,8 @@ RF.DATASETS["elecno2"] = dict(csv=_ED / "elec_no2_change.csv", target_col="dy_sc
 # LT variants (revision Dec 27), all near VRNN's 20,758 parameters on Jena; v3 is LTCarry (lt_carry.py)
 VARIANTS = {"LT_structured": ("LT_structured", {}), "v1": ("LT_structured", dict(state_dim=56, pred_hidden=16, hyper_hidden_dim=12)),
             "v2": ("LT_structured", dict(state_dim=48, pred_hidden=20, hyper_hidden_dim=12)), "v3": ("LT_structured", {}),
-            "LT_unstructured": ("LT_unstructured", {}), "VRNN": ("VRNN", {}), "DSSM": ("DSSM", {}), "GRU": ("DSSM", {})}
+            "LT_unstructured": ("LT_unstructured", {}), "VRNN": ("VRNN", {}), "DSSM": ("DSSM", {}), "GRU": ("DSSM", {}),
+            "LT_structured_ig": ("LT_structured", {}), "LT_unstructured_ig": ("LT_unstructured", {})}  # _ig = innovation-gated LT (lt_innov.py, Dec 30)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True, choices=list(VARIANTS))
@@ -88,6 +89,9 @@ def _build_v(cfg):
         from utils.model_builders import _get_x_dim, _get_y_dim
         from gru_baseline import GRUGauss
         return GRUGauss(x_dim=_get_x_dim(cfg), y_dim=_get_y_dim(cfg))
+    if a.model.endswith("_ig"):
+        from lt_innov import make_gated
+        return make_gated(_build(cfg))
     if a.model != "v3": return _build(cfg)
     from utils.model_builders import _get_x_dim, _get_y_dim
     from models.predictor_template import predictor_template

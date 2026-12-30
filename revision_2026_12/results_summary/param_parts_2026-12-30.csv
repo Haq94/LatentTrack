@@ -1,0 +1,11 @@
+dataset_inputs,model,total,input_encoder,recurrent_gru,latent_network,predictor_or_decoder
+London (6 inputs),LT-S,19701,162,14400,2208 (posterior 1040 + transition 1168),2931 (hypernet)
+London (6 inputs),LT-U,20691,220,14784,2080 (posterior 1040 + prior 1040),3607 (hypernet)
+London (6 inputs),VRNN,20506,84,17280,2168 (prior 988 + encoder 1072 + z embedding 108),974 (decoder)
+London (6 inputs),DSSM,21982,580,16512,3268 (prior 1636 + posterior 1632),1622 (decoder)
+London (6 inputs),GRU,20306,580,16512,0,3214 (decoder)
+Beijing (12 inputs),LT-S,20565,216,14400,2208,3741
+Beijing (12 inputs),LT-U,21717,286,14784,2080,4567
+Beijing (12 inputs),VRNN,20722,156,17280,2168,1046
+Beijing (12 inputs),DSSM,22222,700,16512,3268,1742
+Beijing (12 inputs),GRU,20690,700,16512,0,3478
