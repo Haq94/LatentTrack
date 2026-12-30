@@ -15,20 +15,23 @@ import torch, torch.nn as nn, torch.nn.functional as F
 from models.hypernet import HyperNet
 from models.latenttrack import LOGVAR_CLAMP_MIN, LOGVAR_CLAMP_MAX
 
-H = 9
+H0 = 9
 KINDS = {"film": (16, 20), "film_shared": (21, 20), "shift": (21, 20), "scale": (21, 20),
-         "lora1": (13, 20), "lora2": (8, 20), "last": (21, 20), "subspace": (16, 14)}   # kind: (hh, enc_dim)
+         "lora1": (13, 20), "lora2": (8, 20), "last": (21, 20), "subspace": (16, 14),
+         # Dec 30 (Haq: start with LoRA variants): LoRA on the wide 2 x 32 predictor (the wide FiLM adapter won road seed 0), and
+         # shared-basis LoRA: each layer gets U diag(s(z)) V^T with U, V learned and shared, so z sets only 4 numbers per layer.
+         "lora1w": (6, 14, 32), "lora2w": (4, 13, 32), "lorab4": (24, 19)}   # kind: (hh, enc_dim[, H])
 R_SUB = 8
 
 def make_kind(build, cfg, x_dim, y_dim, kind):
-    hh, enc = KINDS[kind]
+    hh, enc = KINDS[kind][:2]; H = KINDS[kind][2] if len(KINDS[kind]) > 2 else H0
     c = dict(cfg); c["enc_dim"] = enc
     model = build(c); base = model.__class__
     shapes = [(x_dim, H), (H, H), (H, 2 * y_dim)]                     # (in, out)
     n_full = sum(i * o + o for i, o in shapes)
-    r = {"lora1": 1, "lora2": 2}.get(kind, 0)
+    r = {"lora1": 1, "lora2": 2, "lora1w": 1, "lora2w": 2, "lorab4": 4}.get(kind, 0)
     P = {"film": 4 * H, "film_shared": 2 * H, "shift": 2 * H, "scale": 2 * H, "last": H * 2 * y_dim + 2 * y_dim,
-         "subspace": R_SUB}.get(kind, r * sum(i + o for i, o in shapes))
+         "subspace": R_SUB, "lorab4": r * len(shapes)}.get(kind, r * sum(i + o for i, o in shapes))
 
     def unpack(th):                                                   # flat (R, n_full) -> [(W (R,o,i), b (R,o))]
         out, k = [], 0
@@ -49,6 +52,13 @@ def make_kind(build, cfg, x_dim, y_dim, kind):
                 W = theta[:, :H * 2 * y_dim].view(-1, 2 * y_dim, H); b = theta[:, H * 2 * y_dim:]
                 u = torch.relu(L[1](torch.relu(L[0](x))))
                 out = L[2](u) + torch.einsum("boi,bi->bo", W, u) + b    # shared output layer plus the z-set change
+            elif kind == "lorab4":
+                u = x
+                for li in range(len(shapes)):
+                    sc = theta[:, li * r:(li + 1) * r]                                     # (B, r) from z
+                    u = L[li](u) + ((u @ self.lb_v[li]) * sc) @ self.lb_u[li].t()        # U diag(s) V^T u
+                    if li < 2: u = torch.relu(u)
+                out = u
             elif kind.startswith("lora"):
                 u, k = x, 0
                 for li, (i, o) in enumerate(shapes):
@@ -74,6 +84,9 @@ def make_kind(build, cfg, x_dim, y_dim, kind):
         model.b1 = model.b2 = model.b3 = None
     else:
         model.b1, model.b2, model.b3 = (nn.Linear(i, o) for i, o in shapes)
+        if kind == "lorab4":
+            model.lb_u = nn.ParameterList([nn.Parameter(0.1 * torch.randn(o, r)) for i, o in shapes])
+            model.lb_v = nn.ParameterList([nn.Parameter(0.1 * torch.randn(i, r)) for i, o in shapes])
     model.hyper = HyperNet(model.z_dim, P, hidden_dim=hh)
     with torch.no_grad():
         last = model.hyper.net[-1]; last.weight.mul_(0.1); last.bias.zero_()   # start close to the shared predictor

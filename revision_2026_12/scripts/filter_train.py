@@ -57,7 +57,7 @@ VARIANTS = {"LT_structured": ("LT_structured", {}), "v1": ("LT_structured", dict
             "LT_structured_hpred": ("LT_structured", {}),
             "LT_structured_film": ("LT_structured", {}),
             "LT_structured_films": ("LT_structured", {}),
-            **{f"LT_structured_ad_{k}": ("LT_structured", {}) for k in ["film", "film_shared", "shift", "scale", "lora1", "lora2", "last", "subspace"]}}  # adapter taxonomy (lt_adapter_kinds.py)  # _films = adapter with a small shared predictor (lt_adapter.SMALL)  # _film = LT as an adapter on a shared predictor (lt_adapter.py, Dec 30)  # _hpred = diagnostic ablation, predictor also sees P h_{t-1} (lt_hpred.py)  # _ig = innovation-gated LT (lt_innov.py, Dec 30)
+            **{f"LT_structured_ad_{k}": ("LT_structured", {}) for k in ["film", "film_shared", "shift", "scale", "lora1", "lora2", "last", "subspace", "lora1w", "lora2w", "lorab4"]}}  # adapter taxonomy (lt_adapter_kinds.py)  # _films = adapter with a small shared predictor (lt_adapter.SMALL)  # _film = LT as an adapter on a shared predictor (lt_adapter.py, Dec 30)  # _hpred = diagnostic ablation, predictor also sees P h_{t-1} (lt_hpred.py)  # _ig = innovation-gated LT (lt_innov.py, Dec 30)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True, choices=list(VARIANTS))
