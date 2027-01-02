@@ -47,6 +47,7 @@ RF.DATASETS["londond"] = dict(csv=(_FD / "london_change.csv"), target_col="dy_sc
 _ED = Path(os.environ.get("LT_ELEC_DATA", "/mnt/project-files/lt-electricity/data"))
 RF.DATASETS["elecde"] = dict(csv=_ED / "elec_de_change.csv", target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=14, horizon=1, downsample=1)  # Germany-Luxembourg
 RF.DATASETS["elecno2"] = dict(csv=_ED / "elec_no2_change.csv", target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=14, horizon=1, downsample=1)  # southern Norway
+RF.DATASETS["pedmel"] = dict(csv=Path(os.environ.get("LT_PED_DATA", "/mnt/project-files/lt-pedestrian/data")) / "ped_mel_change.csv", target_col="dy_scaled", drop_cols=["date", "y_observed", "y"], x_dim=14, horizon=1, downsample=1)  # Melbourne pedestrians T9 + 6 sensors (Dec 30, from the pedestrian machine)
 # LT variants (revision Dec 27), all near VRNN's 20,758 parameters on Jena; v3 is LTCarry (lt_carry.py)
 VARIANTS = {"LT_structured": ("LT_structured", {}), "v1": ("LT_structured", dict(state_dim=56, pred_hidden=16, hyper_hidden_dim=12)),
             "v2": ("LT_structured", dict(state_dim=48, pred_hidden=20, hyper_hidden_dim=12)), "v3": ("LT_structured", {}),
@@ -60,7 +61,7 @@ VARIANTS = {"LT_structured": ("LT_structured", {}), "v1": ("LT_structured", dict
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True, choices=list(VARIANTS))
-ap.add_argument("--seed", type=int, required=True); ap.add_argument("--ds", required=True, choices=["lorenz96", "airq", "lorenz96d", "airqd", "windd", "trafficd", "londond", "elecde", "elecno2"])
+ap.add_argument("--seed", type=int, required=True); ap.add_argument("--ds", required=True, choices=["lorenz96", "airq", "lorenz96d", "airqd", "windd", "trafficd", "londond", "elecde", "elecno2", "pedmel"])
 ap.add_argument("--warm_epochs", type=int, default=6); ap.add_argument("--cap", type=int, default=100)
 ap.add_argument("--patience", type=int, default=3); ap.add_argument("--val_frac", type=float, default=0.1)
 ap.add_argument("--ystd", action="store_true", help="standardise the target with training-split mean and SD"); ap.add_argument("--K_eval", type=int, default=100); ap.add_argument("--resume", action="store_true")
@@ -174,7 +175,7 @@ torch.manual_seed(int(cfg.seed_eval)); np.random.seed(int(cfg.seed_eval))
 with torch.no_grad(): res = real_eval(m, None, eval_cfg=cfg)
 import pandas as pd
 T_ = len(res["series__y"]); keep = np.ones(T_, bool)
-if a.ds.startswith("airq") or a.ds in ("windd", "trafficd", "londond"):
+if a.ds.startswith("airq") or a.ds in ("windd", "trafficd", "londond", "elecde", "elecno2", "pedmel"):  # Jan 2: electricity and pedestrian sets added, as scored on the other machine
     obs = pd.read_csv("/home/user/campaign/data/filter/airq_aoti.csv" if a.ds.startswith("airq") else str(RF.DATASETS[a.ds]["csv"]))["y_observed"].values.astype(bool); N_ = len(obs); ntr_ = int(N_*0.7); keep = obs[ntr_+1:ntr_+1+T_]
 sub = {k: np.asarray(res[k])[keep] for k in ("series__mu_samps", "series__var_samps", "series__y", "series__nll_pt", "series__mse_pt", "series__var_tot", "series__mean")}
 nll = np.asarray(sub["series__nll_pt"]).reshape(int(keep.sum()), -1).mean(1); mse = np.asarray(sub["series__mse_pt"]).reshape(int(keep.sum()), -1).mean(1)
