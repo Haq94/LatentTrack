@@ -117,22 +117,13 @@ out.append(t)
 
 lon_rows = [("LT-adapter (FiLM)", "LT_structured_films"), ("VRNN", "VRNN"), ("LT-Structured", "LT_structured"),
             ("LT-Unstructured", "LT_unstructured"), ("GRU", "GRU")]
-lon = {}
-lines = [r"\begin{table}[h]", r"\centering\small",
-         r"\caption{London check, seed 0 only (stride 32). Test set.}", r"\label{tab:adapter_london}",
-         r"\begin{tabular}{lrrrrr}", r"\toprule",
-         r"Model & NLL$\downarrow$ & CRPS$\downarrow$ & MSE$\downarrow$ & Calib.\ err.$\downarrow$ & Best epoch \\", r"\midrule"]
-for name, m in lon_rows:
-    r = load("londond", m, 0)
-    if r:
-        lines.append(f"{name}{'' if r['p10'] else '$^\\dagger$'} & {f(r['nll'])} & {f(r['crps'])} & {f(r['mse'])} & {f(r['cal'])} & {r['ep']} \\\\")
-lines += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
-out.append("\n".join(lines))
+t, lon = table("londond", lon_rows, "London smart meters (stride 32). Same layout as Table~\\ref{tab:adapter_road}.", "tab:adapter_london")
+out.append(t)
 
 # per-seed NLL lines and Mann-Whitney p for the headline comparisons
 stats = []
 for nm, per, a, b in [("road", road, "LT-adapter (FiLM)", "VRNN"), ("wind", wind, "LT-adapter (FiLM)", "VRNN"),
-                      ("wind", wind, "LT-adapter (LoRA rank 1)", "VRNN"), ("beijing", air, "LT-adapter (FiLM)", "VRNN")]:
+                      ("wind", wind, "LT-adapter (LoRA rank 1)", "VRNN"), ("beijing", air, "LT-adapter (FiLM)", "VRNN"), ("london", lon, "LT-adapter (FiLM)", "VRNN")]:
     if a in per and b in per:
         va = [per[a][s]["nll"] for s in SEEDS if s in per[a]]
         vb = [per[b][s]["nll"] for s in SEEDS if s in per[b]]
