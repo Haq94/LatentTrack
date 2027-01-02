@@ -2,7 +2,8 @@
 # next to the FiLM adapter they vary. Runs still training are listed as not finished; nothing is estimated.
 import json, os
 import sys, os
-R=os.path.join(sys.argv[1] if len(sys.argv)>1 else os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','results','r15_patience10'),'trafficd')
+DS=sys.argv[3] if len(sys.argv)>3 else 'trafficd'   # optional 3rd argument: windd for the wind ablations
+R=os.path.join(sys.argv[1] if len(sys.argv)>1 else os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','results','r15_patience10'),DS)
 rows=[('LT_structured_films','FiLM adapter (reference): predictor width 9, hypernet width 16, latent 8'),
  ('LT_structured_abl_hh8','Hypernet width 8'),('LT_structured_abl_hh32','Hypernet width 32'),
  ('LT_structured_abl_z4','Latent size 4'),('LT_structured_abl_z16','Latent size 16'),
@@ -13,6 +14,13 @@ out=[r'\begin{table}[h]\centering\small',
  r'\caption{Adapter ablations on road traffic, seed 0, patience 10. Each variant changes one part of the FiLM adapter and is re-matched to about 20,800 total parameters. VRNN on this seed: test NLL 0.849. Single seed, so differences are indicative only.}',
  r'\label{tab:adapter_ablation}',r'\begin{tabular}{lrrrrrr}\toprule',
  r'Variant & Params & NLL$\downarrow$ & CRPS$\downarrow$ & MSE$\downarrow$ & Calib.\ err.$\downarrow$ & Best epoch \\\midrule']
+if DS=='windd':
+    rows=[('LT_structured_ad_film','FiLM adapter (reference): predictor width 9, hypernet width 16, latent 8')]+\
+         [r for r in rows if r[0] in ('LT_structured_abl_z4','LT_structured_abl_z16','LT_structured_ad_shift','LT_structured_ad_scale','LT_structured_ad_film_shared')]
+    vd=os.path.join(os.path.dirname(R),'windd','VRNN','seed_0','calib_test_scored.json')
+    vtxt='%.3f'%json.load(open(vd))['nll_mean'] if os.path.exists(vd) else 'not available'
+    out[1]=r'\caption{Adapter ablations on wind power, seed 0, patience 10. Each variant changes one part of the FiLM adapter and is re-matched to about 20,800 total parameters. VRNN on this seed: test NLL '+vtxt+'. Single seed, so differences are indicative only.}'
+    out[2]=r'\label{tab:adapter_ablation_wind}'
 fin=0
 for m,name in rows:
     d=f'{R}/{m}/seed_0'; F=f'{d}/final_test.json'; C=f'{d}/calib_test_scored.json'
