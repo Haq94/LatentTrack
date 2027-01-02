@@ -7,7 +7,7 @@
 # Needs: LT_ORIG (Haq's original LatentTrack code: trainer, configs), LT_FILTER_DATA and, for elecde/elecno2, LT_ELEC_DATA.
 set -euo pipefail
 DS=$1; M=$2; S=$3; OUT=${4:-revision_2026_12/results/reproduce}
-: "${LT_ORIG:?set LT_ORIG to Haq's original LatentTrack code (see README)}"
+: "${LT_ORIG:?set LT_ORIG to the original LatentTrack code folder, see README}"
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1} MKL_NUM_THREADS=${MKL_NUM_THREADS:-1}
 D=$OUT/$DS/$M/seed_$S
 if [ ! -f $D/final_test.json ]; then
