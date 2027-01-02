@@ -84,6 +84,7 @@ are the ablations (see `scripts/lt_adapter.py` and `scripts/lt_adapter_kinds.py`
 python3 revision_2026_12/reproduce/param_counts.py          # counts of every trained model, vs VRNN
 python3 revision_2026_12/reproduce/make_tables.py --root OUT --out rev_tables_adapter.tex
 python3 revision_2026_12/reproduce/make_ablation_table.py OUT rev_tables_ablation.tex
+python3 revision_2026_12/reproduce/make_main_table.py --root OUT --out rev_table_main.tex   # main-text Table (adapter vs VRNN, one row per dataset)
 ```
-`run_all.sh` runs both table scripts at the end. `make_tables.py` prints each dataset's per-seed test NLL and the two-sided Mann-Whitney p value against VRNN.
+`run_all.sh` runs the three table scripts at the end. `make_tables.py` prints each dataset's per-seed test NLL and the two-sided Mann-Whitney p value against VRNN.
 With no `--root` it reads the results committed in `revision_2026_12/results/`.
